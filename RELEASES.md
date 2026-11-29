@@ -23,6 +23,51 @@ unaltered, while those say Apple vouched for it.
 
 ---
 
+## 1.1 (29 November 2026)
+
+Fixes from a full review of 1.0. Hidden icons are detected more reliably:
+icons covered by the frontmost app's menus now count, every item is measured
+against the display that holds the menu bar, and a slow app no longer makes
+icons blink in and out. The strip updates while open, sizes glyphs at their
+natural size, closes on Escape, an app switch or a Space change, matches the
+menu bar's light or dark tone, and works from the keyboard and VoiceOver.
+Mirrored menus show image-only and custom-view entries, mixed states and
+shortcuts on keys like Delete and the arrows, and choosing an entry from a menu
+the app has since rebuilt still works. Scanning pauses while the displays
+sleep. The app icon's shadows now fall below the artwork.
+
+Developer ID signed, notarized and stapled. Verified from a quarantined copy.
+
+| | |
+|---|---|
+| Marketing version | 1.1 |
+| Build | 3 |
+| Minimum macOS | 26.0 |
+| File | `Mezzanine-1.1.dmg` (1.7 MB) |
+
+**Hashes**
+
+```
+DMG  sha256  2fca6e96b748e88f60903ad98573f6dbf8fbe5de20fa6573e3534e8bc4c3430e
+DMG  cdhash  4c1ff32742fac6eea39817f3eec0ed1efe8aa798
+app  cdhash  908fc206265149b5d3c3da63be935ca2d3ab8afb
+```
+
+**Notarization:** two submissions, because the app and the disk image are
+separate artifacts:
+
+```
+8ba25292-ab99-475f-b987-e9df2f9b3658   Mezzanine.zip   Accepted   app
+749c21e8-b3bc-48ea-acce-be258760e521   Mezzanine-1.1.dmg   Accepted   shipped
+```
+
+Signature timestamps: app `2026-11-29 03:18:52`, DMG `2026-11-29 03:19:15`.
+
+**Notes.** Produced by `scripts/release.sh` end to end from clean, run from the
+agent-ui daemon with the App Store Connect API key passed directly
+(`NOTARY_KEY_ID` / `NOTARY_ISSUER`), because that process can't read the
+keychain profile.
+
 ## 1.0 — 29 July 2026
 
 First public release. Developer ID signed, notarized and stapled. Verified from
