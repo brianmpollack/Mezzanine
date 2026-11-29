@@ -8,8 +8,9 @@
 	     it against your Developer ID certificate.
 
 	     Your team ID is the 10-character string in Xcode ▸ Settings ▸ Accounts,
-	     or at developer.apple.com ▸ Membership. Signing.xcconfig needs the same
-	     value for Xcode's own builds. -->
+	     or at developer.apple.com ▸ Membership. Signing.local.xcconfig needs the
+	     same value for Xcode's own builds. (Not Signing.xcconfig: that one is
+	     tracked and stays empty.) -->
 
 	<!-- Signed for distribution outside the App Store. The Mac App Store isn't
 	     an option: it requires the sandbox, and the sandbox blocks reading other

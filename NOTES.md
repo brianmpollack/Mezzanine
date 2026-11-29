@@ -2,8 +2,8 @@
 
 Reaches the menu bar icons macOS hides when the bar overflows (the notch on a
 MacBook, or just too many icons). Clicking the chevron opens a bar beneath the
-menu bar showing every hidden icon with its real glyph; clicking one opens that
-app's actual menu.
+menu bar showing every hidden icon with its real glyph; clicking one opens a
+copy of that app's menu, and choosing an entry presses the real one.
 
 Most of what's below is stuff that cost real time to work out and isn't
 documented anywhere obvious.
@@ -23,12 +23,19 @@ back to app icons and everything else still works.
 **`MirroredMenu`** — rebuilds a hidden item's menu as our own and forwards the
 chosen entry back to the real menu item.
 
-**`OverflowPanel` / `OverflowStripView`** — the bar itself. A borderless panel at
-menu level, 33pt tall, 5pt below the menu bar, centered on our status item.
+**`OverflowPanel` / `OverflowStripView`**: the bar itself. A borderless,
+non-activating panel at menu level, 33pt tall, hung 5pt below our status item's
+window and centered on it. Its top edge is fixed when it opens (an auto-hiding
+menu bar slides away under it), and it re-centers whenever its content changes
+width. Each cell is as wide as its item is on the menu bar, not as wide as the
+latest capture, so animated glyphs don't make it shift. Escape closes it.
+Opened from the keyboard or VoiceOver it also takes key status: arrows choose,
+Return opens, and Command shortcuts close it rather than reaching Mezzanine's
+own menu. Opened with a click it leaves the keyboard with the app in front.
 
 **`AppDelegate`** — status item, badge, background scanning.
 
-Left-click opens the bar. Right-click gives version and Quit.
+Left-click opens the bar. Right-click or Control-click gives version and Quit.
 
 ---
 
@@ -55,8 +62,23 @@ one is image-related. Real glyphs require screen capture.
 
 **Hidden items still have live window backing stores.** ScreenCaptureKit will
 capture them even though they're `onscr=false`. Matching an Accessibility item
-to its window is exact on center-x — the window is a few points wider but shares
-the item's center precisely.
+to its window is exact on center-x: the window is a few points wider but shares
+the item's center precisely. Center-x alone isn't enough, though. Other things
+live at the status window level too (Magnet parks a full-screen transparent
+overlay there, centered on the screen's midline, which overflowed items pass
+through), so a candidate also has to be bar-height, about the item's width, and
+on the item's row.
+
+**An app's own menus win over status items.** When the frontmost app's menus
+run long enough to reach the status area, macOS stops drawing the items they
+cover, and those items keep positions that look on screen. So the drawable
+region starts where the frontmost app's last menu title ends, read from its
+`AXMenuBar` each scan.
+
+**A messaging timeout covers one element, not its descendants.** Setting it on
+an app element does nothing for the extras bar or the items copied out of its
+replies; those wait the system default of several seconds. Every read sets the
+timeout on its own target.
 
 **Bundled icon assets are not a substitute.** Docker ships 13 status item images
 (6 animation frames, 6 sync frames, an update badge) and picking the right one
@@ -83,6 +105,12 @@ left of the primary has **negative** x coordinates. Geometry is computed per
 screen for that reason; measuring against a single screen made the badge claim
 every icon was hidden the moment a second monitor was in use.
 
+Every item is measured against one display: the one holding the rightmost
+item, since that's never the one dropped. Measuring each item against
+whichever display its origin falls on got overflow wrong when a monitor sits
+left of the bar's display, because items pushed past the bar's left edge land
+on that monitor and look comfortably on screen there.
+
 Cocoa measures up from the bottom-left of the primary display, Accessibility
 measures down from its top-left. `MenuBarGeometry` flips once at construction.
 
@@ -98,8 +126,23 @@ A full scan was **2143ms**, running every 2 seconds on the main thread. 121 of
 processes never answer at all and burned the full 500ms messaging timeout each.
 
 Now ~**20ms** steady state: skip `.prohibited` processes (verified no status
-item owner is one), 0.1s timeout, cache apps that report no extras bar with
-staggered re-checks, and run the whole thing off the main thread.
+item owner is one), a 0.1s timeout on every read, cache apps that report no
+extras bar with staggered re-checks, and run the whole thing off the main
+thread.
+
+The cache records a definite "no extras bar" straight away. A timeout isn't an
+answer: it stands in with that app's last good reading for up to two scans
+rather than dropping its icons, and only an app that goes unanswered three
+scans running (some never reply at all) is backed off like an empty one. Apps
+launched in the last 30 seconds aren't cached as empty, because they often
+answer before creating their status item. The frontmost app's menu frames and
+each item's identifier fall back to their last good reading the same way, so
+one slow reply doesn't make the badge or the strip flicker.
+
+Scans run every 2 seconds with a quarter of that as timer tolerance, and also
+immediately on an app switch (the frontmost app's menus decide how much room
+status items get) and on an app quitting. Scanning stops entirely while the
+displays sleep or the user is switched out, and resumes with a fresh scan.
 
 ### The cost of moving it off the main thread
 
@@ -129,22 +172,23 @@ rule meeting an SDK that predates it:
 - `OverflowPanel` needs an `isolated deinit`. A plain `deinit` is nonisolated
   and so can't read the panel's own `dismissMonitor`, an opaque `Any?`.
 
-  This is what sets `MACOSX_DEPLOYMENT_TARGET`: isolated deinit needs runtime
-  support, so 26.0 is the floor. Everything else here is older — `Mutex` wants
-  15.0 — so dropping below 26.0 means giving up the isolated `deinit`, which
-  `hide()` already makes redundant since it removes the monitor itself.
+  This does not set the deployment target, although it once looked like it
+  would: isolated deinit back-deploys, and the project builds cleanly with
+  `MACOSX_DEPLOYMENT_TARGET=15.0`. The real compile-time floor is `Mutex`,
+  which wants 15.0. `MACOSX_DEPLOYMENT_TARGET` is 26.0 because that's the only
+  system the app has been run on, not because anything requires it. Lowering
+  it means testing the menu bar behavior described here on the older system
+  first.
 - `kAXTrustedCheckOptionPrompt` is spelled out as a string literal. The header
   declares it `extern CFStringRef` with no `const`, so Swift imports it as a
   mutable global that strict concurrency won't read from an isolated context —
   and there's nowhere to move the reference to, because the reference *is* the
   violation.
 
-The project builds at `SWIFT_VERSION = 5.0`, where all of the above are
-warnings. It is currently clean under `SWIFT_VERSION=6.0` too, which is worth
-re-checking after touching any of this:
-
-    xcodebuild -scheme Mezzanine -configuration Release \
-        build CODE_SIGNING_ALLOWED=NO SWIFT_VERSION=6.0
+The project builds at `SWIFT_VERSION = 6.0`, so strict concurrency is enforced
+and every one of the above is an error, not a warning. The serial scan queue
+and the `isScanning` flag in `AppDelegate` are now only there to stop scans
+from overlapping; the caches are safe either way.
 
 ---
 
@@ -290,9 +334,12 @@ App-Specific Passwords, then store it in the keychain once:
 ```
 xcrun notarytool store-credentials mezzanine-api \
     --apple-id "<the Apple ID on the team>" \
-    --team-id "<your team ID>" \
-    --password "xxxx-xxxx-xxxx-xxxx"
+    --team-id "<your team ID>"
 ```
+
+Leave `--password` off and notarytool prompts for it. Passing it on the command
+line writes a working credential into your shell history, and shows it in `ps`
+while the command runs.
 
 Preferred over a password is an App Store Connect API key, which belongs to the
 team rather than a person and is revocable on its own — `release.sh` prints the
@@ -322,8 +369,14 @@ rejected
 source=Unnotarized Developer ID
 ```
 
-The script zips the app, submits it, and blocks on `--wait`. Usually a few
-minutes.
+The script zips the app and submits it, writes the submission ID to
+`build/submission-id` the moment Apple issues it, then waits with
+`notarytool wait` and reads the verdict with `notarytool info`. Usually a few
+minutes. Upload and wait are deliberately separate calls: `submit --wait` only
+prints the ID, so a run that died mid-wait used to lose the only handle on a
+finished scan. With the ID saved, `--staple-only` can pick the run back up
+without rebuilding or resubmitting. (The DMG's submission, further down, still
+uses `submit --wait`, since nothing needs resuming at that point.)
 
 Then it **staples** the ticket to the app. Stapling embeds the ticket in the
 bundle so first launch works with no network. Unstapled, a user offline on first
@@ -367,12 +420,12 @@ and assess that.
 
 ### When notarization fails
 
-`--wait` prints the status. `Invalid` means the scan found something; get the
-reasons with the submission ID it printed:
+The verdict step prints the status. `Invalid` means the scan found something;
+the script prints the exact command for the reasons, which is:
 
 ```
-xcrun notarytool log <submission-id> --keychain-profile notary
-xcrun notarytool history --keychain-profile notary
+xcrun notarytool log <submission-id> --keychain-profile mezzanine-api
+xcrun notarytool history --keychain-profile mezzanine-api
 ```
 
 The usual causes are all things the preflight already checks, so a failure here
@@ -428,8 +481,10 @@ Still outstanding:
   for anyone deciding whether to download it.
 
 **3. Optional, not started:**
-- Show *all* icons in the bar rather than only hidden ones (Bartender does;
-  roughly a one-line change to the filter in `AppDelegate.refresh`)
+- Show *all* icons in the bar rather than only hidden ones (Bartender does).
+  Mostly the filter in `AppDelegate.refresh`, plus reading tooltips and
+  identifiers for every item: `scanRaw` reads them only for hidden ones, since
+  they cost a round trip each.
 - Right-click on a bar icon. There's no Accessibility action for a secondary
   click — every item exposes only `AXPress` — so this needs the real item to be
   on screen. Currently unreachable.

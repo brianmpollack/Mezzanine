@@ -23,7 +23,12 @@ Mezzanine puts a chevron at the right of your menu bar with a count of what's
 missing. Click it and a slim bar opens directly beneath the menu bar showing
 every hidden icon, each rendered with its **real glyph** — Docker's whale with
 its update badge, a sync spinner mid-spin, whatever is actually on screen.
-Click one and its genuine menu opens.
+Click one and a copy of its menu opens; choosing an entry presses the real one
+in the owning app.
+
+It works from the keyboard too. With Full Keyboard Access or VoiceOver, press
+the chevron, move along the bar with the arrow keys, and press Return to open
+an icon's menu. Escape closes the bar.
 
 <!-- Screenshot goes here: the overflow bar open under a notched menu bar.
      Save it as docs/screenshot.png and swap in:
@@ -96,7 +101,7 @@ reads leaves your Mac.
 
 ## How it works
 
-Six small files, no dependencies:
+Seven small files, no dependencies:
 
 | File | Responsibility |
 |---|---|
@@ -105,6 +110,7 @@ Six small files, no dependencies:
 | `MirroredMenu.swift` | Rebuilds a hidden item's menu and forwards the chosen entry back to the real one |
 | `OverflowPanel.swift` / `OverflowStripView.swift` | The bar itself — a borderless panel at menu level, 33pt tall, 5pt below the menu bar |
 | `AppDelegate.swift` | Status item, hidden count badge, background scanning |
+| `MezzanineApp.swift` | The app entry point; everything else hangs off the app delegate |
 
 Two findings worth knowing if you're reading the code:
 
@@ -119,8 +125,8 @@ display, since a monitor placed left of the primary has negative x.
 which 1991 ms was asking the ~120 running processes that have no status items at
 all, two of which never answer and burn the full messaging timeout each. It now
 runs at roughly **20 ms** steady state, off the main thread, by skipping
-`.prohibited` processes, dropping the timeout to 0.1 s, and caching which apps
-came back empty with staggered re-checks.
+`.prohibited` processes, putting a 0.1 s timeout on every read, and caching
+which apps came back empty with staggered re-checks.
 
 [`NOTES.md`](NOTES.md) is the long version: every non-obvious thing this cost
 time to work out, including the strict-concurrency fallout from moving the scan
@@ -182,6 +188,9 @@ genuinely reaches other apps' items is a direct download.
 - **Untested on a display stacked above or below the primary.** The geometry
   goes through the same code path, but that arrangement was never available to
   try. Reports welcome.
+- **Menus are mirrored as text.** Entries that are custom views (a slider, a
+  status row) or images appear under their accessibility description or label,
+  and choosing one presses it; their controls can't be operated from the copy.
 - **Items without a menu** (those running a target/action instead) are pressed
   directly, which works while hidden — but if the press doesn't take, Mezzanine
   falls back to activating the owning app.

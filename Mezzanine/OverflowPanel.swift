@@ -11,6 +11,7 @@ import SwiftUI
 final class OverflowPanel: NSPanel {
 
     private var dismissMonitor: Any?
+    private var escapeMonitors: [Any] = []
     private var onDismiss: (() -> Void)?
 
     init() {
@@ -37,28 +38,71 @@ final class OverflowPanel: NSPanel {
     }
 
     /// Borderless panels are refused key status by default; we need it so the
-    /// strip can take clicks without activating the app.
+    /// strip can take clicks and keystrokes without activating the app.
     override var canBecomeKey: Bool { true }
 
     func show<Content: View>(
         _ content: Content,
         below statusItemButton: NSStatusBarButton,
+        takesKeyboard: Bool,
         onDismiss: @escaping () -> Void
     ) {
         self.onDismiss = onDismiss
+        anchor = statusItemButton
 
         // Lay the strip out before measuring it. Leaving this to
         // `sizingOptions` resizes the window a tick later, after we've already
         // positioned it, which walks the panel off the right edge of the screen.
-        let hosting = NSHostingView(rootView: content)
+        //
+        // The strip keeps changing size while it's open (items come and go,
+        // wide glyphs widen their cells), so it reports each new size and we
+        // resize and re-center in one step rather than letting it grow off the
+        // edge.
+        let hosting = NSHostingView(rootView: content.onGeometryChange(for: CGSize.self) {
+            $0.size
+        } action: { [weak self] size in
+            self?.fit(size)
+        })
         hosting.layoutSubtreeIfNeeded()
         let contentSize = hosting.fittingSize
 
         contentView = hosting
         setContentSize(contentSize)
+        top = nil
         position(below: statusItemButton)
         orderFrontRegardless()
+        // Opened from the keyboard or VoiceOver, the strip takes key status so
+        // it gets the arrows and Return and focus can follow into it. A
+        // non-activating panel can be key without bringing our app forward.
+        // Opened with a click it stays out of the way: the keyboard belongs to
+        // the app the user is working in, and Escape still closes the strip
+        // through the global monitor.
+        if takesKeyboard { makeKey() }
         installDismissMonitor()
+    }
+
+    /// The screen point under the bottom-left of `rect`, a frame in SwiftUI's
+    /// window coordinates (origin top-left), for dropping a menu from a cell.
+    func screenPoint(belowBottomLeftOf rect: CGRect) -> NSPoint? {
+        guard let contentView else { return nil }
+        let inWindow = NSPoint(x: rect.minX, y: contentView.frame.height - rect.maxY)
+        return convertPoint(toScreen: inWindow)
+    }
+
+    /// The status item button we hang from, so a resize can re-center on it.
+    private weak var anchor: NSStatusBarButton?
+    /// The strip's top edge, fixed when it opens. Re-reading it from the
+    /// button on every resize would follow an auto-hiding menu bar up off the
+    /// screen as it slides away.
+    private var top: CGFloat?
+
+    private func fit(_ size: CGSize) {
+        guard isVisible, size.width > 0, size.height > 0,
+              size != contentView?.frame.size,
+              let anchor
+        else { return }
+        setContentSize(size)
+        position(below: anchor)
     }
 
     func hide() {
@@ -77,12 +121,13 @@ final class OverflowPanel: NSPanel {
         let gapBelowMenuBar: CGFloat = 5
         let margin: CGFloat = 10
 
-        let menuBarHeight = screen.safeAreaInsets.top > 0
-            ? screen.safeAreaInsets.top
-            : NSStatusBar.system.thickness
-
-        // Cocoa's y grows upwards from the bottom of the screen.
-        let y = screen.frame.maxY - menuBarHeight - gapBelowMenuBar - size.height
+        // Hang from the bottom of our own status item's window, which spans the
+        // menu bar's full height on every display. `NSStatusBar.thickness` is
+        // the 22pt classic value and comes up short of the 24pt bar on screens
+        // without a notch. Cocoa's y grows upwards from the bottom.
+        let top = self.top ?? buttonWindow.frame.minY - gapBelowMenuBar
+        self.top = top
+        let y = top - size.height
 
         // Center on the button, then keep the whole bar on screen — with enough
         // icons it grows past the edge and has to slide inwards.
@@ -108,13 +153,43 @@ final class OverflowPanel: NSPanel {
             guard !self.frame.contains(NSEvent.mouseLocation) else { return }
             self.onDismiss?()
         }
+
+        // Escape closes it too, wherever the keystroke lands: here when the
+        // strip is key, or in the frontmost app when it isn't. Watching
+        // another app's keys needs the Accessibility access we already hold.
+        escapeMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == Self.escapeKeyCode else { return }
+                self?.onDismiss?()
+            },
+            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == Self.escapeKeyCode, let self else { return event }
+                self.onDismiss?()
+                return nil
+            },
+        ].compactMap { $0 }
     }
+
+    private static let escapeKeyCode: UInt16 = 53
 
     private func removeDismissMonitor() {
         if let monitor = dismissMonitor {
             NSEvent.removeMonitor(monitor)
             dismissMonitor = nil
         }
+        escapeMonitors.forEach(NSEvent.removeMonitor)
+        escapeMonitors = []
+    }
+
+    /// While the strip is key, Command shortcuts would otherwise reach our own
+    /// app's menu, with ⌘Q quitting Mezzanine when the user meant whatever app
+    /// they're in. Treat one as the user moving on: close, and consume it.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        onDismiss?()
+        return true
     }
 
     override func resignKey() {
@@ -122,13 +197,14 @@ final class OverflowPanel: NSPanel {
         onDismiss?()
     }
 
-    /// `isolated` so it can reach `dismissMonitor` at all: the panel is
-    /// main-actor isolated, a plain `deinit` is not, and the monitor token is an
-    /// opaque non-Sendable `Any?`.
+    /// `isolated` so it can reach the monitors at all: the panel is main-actor
+    /// isolated, a plain `deinit` is not, and monitor tokens are opaque
+    /// non-Sendable `Any`s.
     ///
     /// `hide()` already removes the monitor, and the one panel we make lives as
     /// long as the app does, so this is a net rather than a path anything takes.
     isolated deinit {
         if let dismissMonitor { NSEvent.removeMonitor(dismissMonitor) }
+        escapeMonitors.forEach(NSEvent.removeMonitor)
     }
 }

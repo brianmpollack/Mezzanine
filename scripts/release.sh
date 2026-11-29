@@ -83,11 +83,34 @@ TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :teamID' "$EXPORT_OPTIONS")"
 # it resolves the optional include in Signing.xcconfig, so this is the team Xcode
 # will actually build with. Read before anything is built, because the archive
 # guard in preflight has to fire before a round trip to Apple rather than after.
+#
+# stderr is kept rather than discarded: when this fails (xcode-select pointing at
+# the Command Line Tools, an unaccepted license after an Xcode update, a project
+# file broken by a merge) it's the only explanation there is. The awk filters
+# below skip anything that isn't a setting.
 BUILD_SETTINGS="$(xcodebuild -project "$PROJECT" -scheme "$SCHEME" \
-    -configuration Release -showBuildSettings 2>/dev/null)"
+    -configuration Release -showBuildSettings 2>&1)" \
+    || fail "xcodebuild couldn't read the project's build settings:
+
+$BUILD_SETTINGS"
 VERSION="$(awk '$1 == "MARKETING_VERSION" { print $3; exit }' <<<"$BUILD_SETTINGS")"
 XCODE_TEAM="$(awk '$1 == "DEVELOPMENT_TEAM" { print $3; exit }' <<<"$BUILD_SETTINGS")"
 [[ -n "$VERSION" ]] || fail "couldn't read MARKETING_VERSION from $PROJECT"
+
+# --staple-only finishes the app an earlier run built, so the version is that
+# app's, not whatever the project says now. Bumping MARKETING_VERSION between
+# the two would otherwise name, archive and record the old build as the new
+# version, and then block the real new version at the dist guard.
+if [[ "$STAPLE_ONLY" == true && -d "$APP" ]]; then
+    BUILT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+        "$APP/Contents/Info.plist" 2>/dev/null || true)"
+    [[ -n "$BUILT_VERSION" ]] || fail "couldn't read the version of the app at $APP"
+    if [[ "$BUILT_VERSION" != "$VERSION" ]]; then
+        printf 'Note: the project is at %s now; resuming the %s build.\n' \
+            "$VERSION" "$BUILT_VERSION" >&2
+        VERSION="$BUILT_VERSION"
+    fi
+fi
 
 DMG="$BUILD_DIR/$APP_NAME-$VERSION.dmg"
 DIST_DIR="dist/$VERSION"
@@ -145,7 +168,8 @@ Certificates found:
 $DEVELOPER_ID_CERTS
 
 Put the right team ID in scripts/ExportOptions.plist and in DEVELOPMENT_TEAM
-in the Xcode project, then re-run.
+in $SIGNING_CONFIG, then re-run. (Not in the Xcode project's Signing &
+Capabilities: that writes it into project.pbxproj, which is tracked.)
 EOS
     exit 1
 fi
@@ -154,9 +178,19 @@ echo "  ✓ certificate matches team $TEAM_ID"
 # The DMG is signed by hand further down (xcodebuild only signs the app), so the
 # identity has to be pinned to the same team rather than left to codesign's
 # guess — this machine also carries certificates for the personal team.
-SIGN_IDENTITY="$(grep "($TEAM_ID)" <<<"$DEVELOPER_ID_CERTS" \
-    | head -1 | sed 's/.*"\(.*\)".*/\1/')"
-[[ -n "$SIGN_IDENTITY" ]] || fail "couldn't parse a signing identity for team $TEAM_ID"
+#
+# Pinned by SHA-1, not by name. A renewed Developer ID certificate has exactly
+# the same name as the one it replaces, and while both are in the keychain
+# codesign refuses the name as ambiguous. That failure would land after the app
+# has already been notarized, wasting the round trip.
+TEAM_CERTS="$(grep "($TEAM_ID)" <<<"$DEVELOPER_ID_CERTS")"
+SIGN_HASH="$(awk 'NR == 1 { print $2 }' <<<"$TEAM_CERTS")"
+SIGN_IDENTITY="$(head -1 <<<"$TEAM_CERTS" | sed 's/.*"\(.*\)".*/\1/')"
+[[ "$SIGN_HASH" =~ ^[0-9A-F]{40}$ && -n "$SIGN_IDENTITY" ]] \
+    || fail "couldn't parse a signing identity for team $TEAM_ID"
+if (( $(wc -l <<<"$TEAM_CERTS") > 1 )); then
+    echo "  ! more than one Developer ID certificate for $TEAM_ID; the DMG will use $SIGN_HASH"
+fi
 
 if [[ "$SKIP_NOTARIZE" == false ]]; then
     if ! xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
@@ -178,7 +212,8 @@ to be prompted, rather than putting the secret in your shell history:
   xcrun notarytool store-credentials "$NOTARY_PROFILE" \\
       --apple-id "<the Apple ID on team $TEAM_ID>" --team-id "$TEAM_ID"
 
-Or run with --skip-notarize to produce an unsigned-for-distribution build.
+Or run with --skip-notarize to produce a Developer ID signed build that isn't
+notarized, and so isn't fit to distribute.
 EOS
         exit 1
     fi
@@ -364,8 +399,8 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
     step "Signing DMG"
     # Without a signature of its own the disk image assesses as "no usable
     # signature" however well notarized the app inside it is.
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
-    echo "  ✓ signed as $SIGN_IDENTITY"
+    codesign --force --sign "$SIGN_HASH" --timestamp "$DMG"
+    echo "  ✓ signed as $SIGN_IDENTITY ($SIGN_HASH)"
 
     step "Notarizing DMG"
     DMG_OUTPUT="$(xcrun notarytool submit "$DMG" \

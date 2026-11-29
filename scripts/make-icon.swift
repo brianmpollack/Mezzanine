@@ -61,6 +61,22 @@ func gradient(_ stops: [(CGColor, CGFloat)]) -> CGGradient {
 
 // MARK: - Drawing
 
+/// A shadow `drop` canvas points below the shape, blurred by `blur` canvas
+/// points.
+///
+/// Shadow offset and blur are the one thing the transform doesn't touch: Core
+/// Graphics applies them in device space, which is unscaled and has y growing
+/// upwards. So they're converted by hand. Left in canvas terms, the shadow
+/// fell upwards (against the flip) and came out the same size in pixels at
+/// every icon size, swamping the small ones.
+func setShadow(in ctx: CGContext, scale: CGFloat, drop: CGFloat, blur: CGFloat, color: CGColor) {
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -drop * scale),
+        blur: blur * scale,
+        color: color
+    )
+}
+
 func drawIcon(in ctx: CGContext, scale: CGFloat) {
     ctx.saveGState()
     ctx.scaleBy(x: scale, y: scale)
@@ -71,11 +87,7 @@ func drawIcon(in ctx: CGContext, scale: CGFloat) {
     // Plate shadow. Soft and low, so the icon sits on the Dock rather than
     // hovering over it.
     ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: 20),
-        blur: 34,
-        color: color(0x000000, alpha: 0.35)
-    )
+    setShadow(in: ctx, scale: scale, drop: 20, blur: 34, color: color(0x000000, alpha: 0.35))
     ctx.addPath(plateShape)
     ctx.setFillColor(color(0x1A2033))
     ctx.fillPath()
@@ -106,7 +118,7 @@ func drawIcon(in ctx: CGContext, scale: CGFloat) {
     )
 
     drawMenuBar(in: ctx, plate: plate)
-    drawStrip(in: ctx, plate: plate)
+    drawStrip(in: ctx, plate: plate, scale: scale)
 
     // Glass edge along the top of the plate.
     ctx.addPath(squirclePath(
@@ -156,7 +168,7 @@ func drawMenuBar(in ctx: CGContext, plate: CGRect) {
 }
 
 /// The mezzanine: the strip of overflowed icons, floating below the bar.
-func drawStrip(in ctx: CGContext, plate: CGRect) {
+func drawStrip(in ctx: CGContext, plate: CGRect, scale: CGFloat) {
     let height = plate.height * 0.245
     let width = plate.width * 0.76
     let strip = CGRect(
@@ -171,11 +183,7 @@ func drawStrip(in ctx: CGContext, plate: CGRect) {
 
     // Shadow first, so the strip reads as floating over the plate.
     ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: 16),
-        blur: 40,
-        color: color(0x000814, alpha: 0.55)
-    )
+    setShadow(in: ctx, scale: scale, drop: 16, blur: 40, color: color(0x000814, alpha: 0.55))
     ctx.addPath(shape)
     ctx.setFillColor(color(0xFFFFFF))
     ctx.fillPath()

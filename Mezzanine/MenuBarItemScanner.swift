@@ -14,23 +14,22 @@ import Synchronization
 struct MenuBarItem: Identifiable {
     let id: String
     let appName: String
-    let bundleIdentifier: String?
     let icon: NSImage?
     /// Extra detail some apps expose (Nextcloud puts its sync status here).
     let tooltip: String?
-    /// Screen frame in Accessibility coordinates. `.zero`-sized when dropped.
+    /// Screen frame in Accessibility coordinates. Overflowed items keep a real
+    /// position even though they aren't drawn; switched-off ones have no size.
     let frame: CGRect
     let isHidden: Bool
     let processIdentifier: pid_t
 
     let element: AXUIElement
 
-    init(id: String, appName: String, bundleIdentifier: String?, icon: NSImage?,
+    init(id: String, appName: String, icon: NSImage?,
          tooltip: String?, frame: CGRect, isHidden: Bool,
          processIdentifier: pid_t, element: AXUIElement) {
         self.id = id
         self.appName = appName
-        self.bundleIdentifier = bundleIdentifier
         self.icon = icon
         self.tooltip = tooltip
         self.frame = frame
@@ -38,13 +37,6 @@ struct MenuBarItem: Identifiable {
         self.processIdentifier = processIdentifier
         self.element = element
     }
-
-    /// Where a synthetic click or drag should aim for this item.
-    var center: CGPoint { CGPoint(x: frame.midX, y: frame.midY) }
-
-    /// Apple's own extras behave differently under a drag and shouldn't be
-    /// volunteered as donors when we're making room.
-    var isSystemItem: Bool { bundleIdentifier?.hasPrefix("com.apple.") ?? false }
 
     /// Clicks the real status item.
     ///
@@ -61,12 +53,10 @@ struct MenuBarItem: Identifiable {
     }
 
     /// Last resort when the item itself can't be opened: bring its app forward.
+    /// By process, not bundle ID: the owner may have no bundle at all, and with
+    /// two copies of an app running only this one owns the item.
     func activateOwningApp() {
-        guard let bundleIdentifier,
-              let app = NSRunningApplication.runningApplications(
-                withBundleIdentifier: bundleIdentifier).first
-        else { return }
-        app.activate()
+        NSRunningApplication(processIdentifier: processIdentifier)?.activate()
     }
 }
 
@@ -83,6 +73,10 @@ nonisolated struct ScannedItem: @unchecked Sendable {
     let frame: CGRect
     let isHidden: Bool
     let tooltip: String?
+    /// The item's Accessibility identifier: for an `NSStatusItem`, usually its
+    /// autosave name. Unlike `index`, it survives the app adding or removing
+    /// its other items.
+    let identifier: String?
     let element: AXUIElement
 }
 
@@ -108,9 +102,29 @@ enum MenuBarItemScanner {
     nonisolated private static let knownEmpty = Mutex<[pid_t: Int]>([:])
     nonisolated private static let recheckAfterScans = 15
 
+    /// A freshly launched app often answers before it has created its status
+    /// item. Caching that answer would hide the item for a whole re-check
+    /// period, so young apps are asked every scan until they've settled.
+    nonisolated private static let launchGracePeriod: TimeInterval = 30
+
+    /// Each app's items from the last scan that read them cleanly, and how many
+    /// scans in a row since have failed to. A busy app (a GC pause, a sync)
+    /// times out now and then; reusing its last answer briefly keeps its icons
+    /// from blinking out of the badge and the strip.
+    nonisolated private static let lastGood = Mutex<[pid_t: (items: [Found], strikes: Int)]>([:])
+    nonisolated private static let maxStrikes = 2
+
+    /// Consecutive scans an app has gone unanswered with no good reading to
+    /// stand in. Some processes never reply at all; past a few misses they're
+    /// backed off like an empty app, or each would cost its full timeout on
+    /// every scan forever.
+    nonisolated private static let unanswered = Mutex<[pid_t: Int]>([:])
+    nonisolated private static let maxUnanswered = 3
+
     /// Long enough for a healthy app to answer, short enough that a wedged one
     /// costs milliseconds instead of half a second. Some processes never reply
-    /// at all and would otherwise dominate the whole scan.
+    /// at all and would otherwise dominate the whole scan. Applied to every
+    /// read, in `copyAttribute`.
     nonisolated private static let messagingTimeout: Float = 0.1
 
     /// The expensive part: pure Accessibility queries, safe to run off the main
@@ -118,7 +132,7 @@ enum MenuBarItemScanner {
     nonisolated static func scanRaw(geometry: MenuBarGeometry) -> [ScannedItem] {
         guard AXIsProcessTrusted() else { return [] }
 
-        var items: [ScannedItem] = []
+        var found: [Found] = []
         var live: Set<pid_t> = []
 
         // Taken as a snapshot and written back once, rather than holding the
@@ -127,6 +141,9 @@ enum MenuBarItemScanner {
         // ever a few redundant queries next time — it's a cache, not state the
         // results depend on.
         var empty = knownEmpty.withLock { $0 }
+        var good = lastGood.withLock { $0 }
+        var silent = unanswered.withLock { $0 }
+        let now = Date()
 
         for app in NSWorkspace.shared.runningApplications {
             // Background-only processes can't put anything in the menu bar.
@@ -141,50 +158,198 @@ enum MenuBarItemScanner {
                 continue
             }
 
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
-            guard let extrasBar: AXUIElement = copyAttribute(appElement, "AXExtrasMenuBar"),
-                  let children: [AXUIElement] = copyAttribute(extrasBar, kAXChildrenAttribute),
-                  !children.isEmpty
-            else {
+            let isControlCenter = app.bundleIdentifier == "com.apple.controlcenter"
+            switch readItems(of: pid, isControlCenter: isControlCenter) {
+            case .items(let items):
+                empty[pid] = nil
+                good[pid] = (items, 0)
+                silent[pid] = nil
+                found += items
+
+            case .noItems:
+                good[pid] = nil
+                silent[pid] = nil
+                let isYoung = app.launchDate.map { now.timeIntervalSince($0) < launchGracePeriod } ?? false
                 // Seed the counter randomly so the re-checks spread across
                 // scans instead of every empty app coming due on the same one.
-                empty[pid] = Int.random(in: 0..<recheckAfterScans)
-                continue
-            }
-            empty[pid] = nil
+                empty[pid] = isYoung ? nil : Int.random(in: 0..<recheckAfterScans)
 
-            let isControlCenter = app.bundleIdentifier == "com.apple.controlcenter"
-            for (index, element) in children.enumerated() {
-                let frame = frameOf(element)
-                let hidden = geometry.isHidden(frame)
-
-                // Control Center keeps a pool of zero-sized placeholders for
-                // modules the user has switched off. Those aren't overflow.
-                if hidden && isControlCenter { continue }
-
-                items.append(
-                    ScannedItem(
-                        processIdentifier: pid,
-                        index: index,
-                        frame: frame,
-                        isHidden: hidden,
-                        // Only hidden items get shown in the strip, so only they
-                        // need a tooltip — these two reads aren't cheap.
-                        tooltip: hidden
-                            ? copyAttribute(element, kAXHelpAttribute)
-                                ?? copyAttribute(element, kAXDescriptionAttribute)
-                            : nil,
-                        element: element
-                    )
-                )
+            case .unanswered:
+                // Not an answer, so not cached as one straight away. Stand in
+                // with the last good reading for a scan or two, then let the
+                // items go; an app that keeps not answering gets backed off.
+                empty[pid] = nil
+                if let last = good[pid], last.strikes < maxStrikes {
+                    good[pid] = (last.items, last.strikes + 1)
+                    found += last.items
+                } else {
+                    good[pid] = nil
+                    let misses = (silent[pid] ?? 0) + 1
+                    if misses >= maxUnanswered {
+                        silent[pid] = nil
+                        empty[pid] = Int.random(in: 0..<recheckAfterScans)
+                    } else {
+                        silent[pid] = misses
+                    }
+                }
             }
         }
 
-        // Drop apps that have quit, so the cache can't grow without bound across
-        // a long uptime.
+        // Drop apps that have quit, so the caches can't grow without bound
+        // across a long uptime.
         knownEmpty.withLock { $0 = empty.filter { live.contains($0.key) } }
+        lastGood.withLock { $0 = good.filter { live.contains($0.key) } }
+        unanswered.withLock { $0 = silent.filter { live.contains($0.key) } }
+
+        // Whether an item is drawn depends on the whole bar (which display it's
+        // on, and how far the frontmost app's menus reach), so classify only once
+        // every frame is in.
+        let layout = geometry.layout(
+            itemFrames: found.map(\.frame),
+            appMenuFrames: geometry.menuBarOwner.map(appMenuFrames(of:)) ?? []
+        )
+
+        var items: [ScannedItem] = []
+        var identifiers = lastIdentifiers.withLock { $0 }
+        for item in found {
+            let hidden = layout.isHidden(item.frame)
+
+            // Control Center keeps a pool of zero-sized placeholders for
+            // modules the user has switched off. Those aren't overflow, but a
+            // module with a real size that didn't fit is, like anyone else's.
+            let isPlaceholder = item.frame.width <= 0 || item.frame.height <= 0
+            if hidden && item.isControlCenter && isPlaceholder { continue }
+
+            items.append(
+                ScannedItem(
+                    processIdentifier: item.processIdentifier,
+                    index: item.index,
+                    frame: item.frame,
+                    isHidden: hidden,
+                    // Only hidden items get shown in the strip, so only they
+                    // need a tooltip or an identity. These reads aren't cheap.
+                    tooltip: hidden
+                        ? copyAttribute(item.element, kAXHelpAttribute)
+                            ?? copyAttribute(item.element, kAXDescriptionAttribute)
+                        : nil,
+                    identifier: hidden ? identifier(of: item, cache: &identifiers) : nil,
+                    element: item.element
+                )
+            )
+        }
+        lastIdentifiers.withLock { $0 = identifiers.filter { live.contains($0.key) } }
         return items
+    }
+
+    /// Each app's item identifiers by position, as last read. The identifier
+    /// is what keeps an item's id steady; a read that times out once would
+    /// otherwise change it for a scan, dropping its glyph and the keyboard
+    /// selection along with it.
+    nonisolated private static let lastIdentifiers = Mutex<[pid_t: [Int: String]]>([:])
+
+    nonisolated private static func identifier(of item: Found,
+                                               cache: inout [pid_t: [Int: String]]) -> String? {
+        switch read(item.element, kAXIdentifierAttribute) as Read<String> {
+        case .value(let identifier):
+            cache[item.processIdentifier, default: [:]][item.index] = identifier
+            return identifier
+        case .absent:
+            cache[item.processIdentifier]?[item.index] = nil
+            return nil
+        case .failed:
+            return cache[item.processIdentifier]?[item.index]
+        }
+    }
+
+    private enum Reading {
+        /// The app's status items, every one read cleanly.
+        case items([Found])
+        /// A definite answer: this app has no status items.
+        case noItems
+        /// The app didn't answer in time, or answered with an error that says
+        /// nothing about whether it has items.
+        case unanswered
+    }
+
+    nonisolated private static func readItems(of pid: pid_t, isControlCenter: Bool) -> Reading {
+        let appElement = AXUIElementCreateApplication(pid)
+        let extrasBar: AXUIElement
+        switch read(appElement, "AXExtrasMenuBar") as Read<AXUIElement> {
+        case .value(let value): extrasBar = value
+        case .absent: return .noItems
+        case .failed: return .unanswered
+        }
+
+        let children: [AXUIElement]
+        switch read(extrasBar, kAXChildrenAttribute) as Read<[AXUIElement]> {
+        case .value(let value): children = value
+        case .absent: return .noItems
+        case .failed: return .unanswered
+        }
+        if children.isEmpty { return .noItems }
+
+        var items: [Found] = []
+        for (index, element) in children.enumerated() {
+            // A frame we couldn't read would look like a switched-off item and
+            // be counted as hidden; better to treat the whole app as unread.
+            guard let frame = readFrame(element) else { return .unanswered }
+            items.append(Found(processIdentifier: pid, index: index, frame: frame,
+                               element: element, isControlCenter: isControlCenter))
+        }
+        return .items(items)
+    }
+
+    /// A status item as first read, before we know whether it's drawn.
+    /// Unchecked for the same reason as `ScannedItem`: the element is only read.
+    nonisolated private struct Found: @unchecked Sendable {
+        let processIdentifier: pid_t
+        let index: Int
+        let frame: CGRect
+        let element: AXUIElement
+        let isControlCenter: Bool
+    }
+
+    /// The frames of the frontmost app's own menus, the Apple menu through its
+    /// last title. A long set of menus covers the left end of the status area,
+    /// and macOS stops drawing the items underneath without moving them, so
+    /// their positions alone still look on screen.
+    ///
+    /// The frontmost app is the one most likely to be busy, so a read that
+    /// doesn't come back falls back to its last good one. Otherwise a single
+    /// timeout would lift the clamp for a scan and the badge would flicker.
+    nonisolated private static func appMenuFrames(of pid: pid_t) -> [CGRect] {
+        if let frames = readAppMenuFrames(of: pid) {
+            lastMenuFrames.withLock { $0 = (pid, frames) }
+            return frames
+        }
+        return lastMenuFrames.withLock { last in
+            last.flatMap { $0.pid == pid ? $0.frames : nil } ?? []
+        }
+    }
+
+    nonisolated private static let lastMenuFrames = Mutex<(pid: pid_t, frames: [CGRect])?>(nil)
+
+    /// Nil when the app didn't answer; empty when it has no menus to read.
+    nonisolated private static func readAppMenuFrames(of pid: pid_t) -> [CGRect]? {
+        let app = AXUIElementCreateApplication(pid)
+        let menuBar: AXUIElement
+        switch read(app, kAXMenuBarAttribute) as Read<AXUIElement> {
+        case .value(let value): menuBar = value
+        case .absent: return []
+        case .failed: return nil
+        }
+        let menus: [AXUIElement]
+        switch read(menuBar, kAXChildrenAttribute) as Read<[AXUIElement]> {
+        case .value(let value): menus = value
+        case .absent: return []
+        case .failed: return nil
+        }
+        var frames: [CGRect] = []
+        for menu in menus {
+            guard let frame = readFrame(menu) else { return nil }
+            frames.append(frame)
+        }
+        return frames
     }
 
     /// Attaches the owning app's name and icon. Cheap, and touches AppKit, so
@@ -195,12 +360,22 @@ enum MenuBarItemScanner {
             appsByPID[app.processIdentifier] = app
         }
 
+        // Ids key the captured-glyph cache, so they have to follow the item
+        // rather than its slot: keyed by position, an app dropping its first
+        // item would hand that item's glyph to the next one along. Fall back to
+        // the position only when there's no identifier, or it isn't unique.
+        var used: Set<String> = []
         let items = scanned.map { raw in
             let app = appsByPID[raw.processIdentifier]
+            var id = "\(raw.processIdentifier)#\(raw.index)"
+            if let identifier = raw.identifier, !identifier.isEmpty,
+               !used.contains("\(raw.processIdentifier).\(identifier)") {
+                id = "\(raw.processIdentifier).\(identifier)"
+            }
+            used.insert(id)
             return MenuBarItem(
-                id: "\(raw.processIdentifier).\(raw.index)",
+                id: id,
                 appName: app?.localizedName ?? "Unknown",
-                bundleIdentifier: app?.bundleIdentifier,
                 icon: app?.icon,
                 tooltip: raw.tooltip,
                 frame: raw.frame,
@@ -210,14 +385,19 @@ enum MenuBarItemScanner {
             )
         }
 
-        // Left-to-right, matching the menu bar. Dropped items have no position,
-        // so park them after the positioned ones and sort those by name.
+        // Left-to-right, matching the menu bar. Overflowed items keep being
+        // assigned positions in the user's order even though they aren't drawn
+        // (see MenuBarGeometry), so those sort by position too. Only items with
+        // no size at all have no meaningful position; they go last, by name.
+        func hasPosition(_ item: MenuBarItem) -> Bool {
+            item.frame.width > 0 && item.frame.height > 0
+        }
         return items.sorted { a, b in
-            switch (a.isHidden, b.isHidden) {
-            case (false, false): return a.frame.minX < b.frame.minX
-            case (true, true):   return a.appName.localizedStandardCompare(b.appName) == .orderedAscending
-            case (false, true):  return true
-            case (true, false):  return false
+            switch (hasPosition(a), hasPosition(b)) {
+            case (true, true):   return a.frame.minX < b.frame.minX
+            case (false, false): return a.appName.localizedStandardCompare(b.appName) == .orderedAscending
+            case (true, false):  return true
+            case (false, true):  return false
             }
         }
     }
@@ -228,18 +408,52 @@ enum MenuBarItemScanner {
     // `scanRaw` on a background queue and `decorate` on the main one.
 
     nonisolated private static func frameOf(_ element: AXUIElement) -> CGRect {
+        readFrame(element) ?? .zero
+    }
+
+    /// Nil when either half of the frame couldn't be read.
+    nonisolated private static func readFrame(_ element: AXUIElement) -> CGRect? {
         var origin = CGPoint.zero
         var size = CGSize.zero
-        if let value: AXValue = copyAttribute(element, kAXPositionAttribute) {
-            AXValueGetValue(value, .cgPoint, &origin)
-        }
-        if let value: AXValue = copyAttribute(element, kAXSizeAttribute) {
-            AXValueGetValue(value, .cgSize, &size)
-        }
+        guard let position: AXValue = copyAttribute(element, kAXPositionAttribute),
+              AXValueGetValue(position, .cgPoint, &origin),
+              let extent: AXValue = copyAttribute(element, kAXSizeAttribute),
+              AXValueGetValue(extent, .cgSize, &size)
+        else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
+    /// An attribute read that keeps "there's nothing there" apart from "the
+    /// app didn't answer", which `copyAttribute` folds together.
+    private enum Read<T> {
+        case value(T)
+        /// The element doesn't have this attribute, or has nothing in it.
+        case absent
+        /// A timeout or other error that says nothing either way.
+        case failed
+    }
+
+    nonisolated private static func read<T>(_ element: AXUIElement, _ name: String) -> Read<T> {
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, name as CFString, &value) {
+        case .success:
+            guard let typed = value as? T else { return .absent }
+            return .value(typed)
+        case .noValue, .attributeUnsupported, .invalidUIElement:
+            // `.invalidUIElement`: the app quit mid-scan. It has no items now.
+            return .absent
+        default:
+            return .failed
+        }
+    }
+
     nonisolated private static func copyAttribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+        // A timeout set on one element covers only that element, not the ones
+        // copied out of its replies, so every read sets it on its own target.
+        // Otherwise only an app's first query is bounded and the rest wait the
+        // system default of several seconds.
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success
         else { return nil }
@@ -264,7 +478,7 @@ struct MenuBarGeometry: Sendable {
 
     /// One display's menu bar, in Accessibility coordinates (origin top-left of
     /// the primary display, y growing down).
-    private struct Display: Sendable {
+    fileprivate struct Display: Sendable {
         /// The whole screen, used to work out which display an item is on.
         let bounds: CGRect
         /// The part of that screen's menu bar status items are drawn into.
@@ -273,7 +487,12 @@ struct MenuBarGeometry: Sendable {
 
     private let displays: [Display]
 
+    /// The app whose menus currently fill the left of the bar.
+    let menuBarOwner: pid_t?
+
     init() {
+        menuBarOwner = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier
+
         // Cocoa measures up from the bottom-left of the primary display;
         // Accessibility measures down from its top-left.
         let flipOrigin = NSScreen.screens
@@ -303,19 +522,62 @@ struct MenuBarGeometry: Sendable {
         }
     }
 
+    /// Works out where status items can be drawn right now, from every item's
+    /// frame and the frames of the frontmost app's menus.
+    ///
+    /// All status items live on one display's bar. The rightmost one is never
+    /// the one dropped, so the display holding it is the bar's display, and
+    /// every item is measured against that, including overflow that's been
+    /// assigned positions past the bar's left edge, which can land on a monitor
+    /// arranged to its left and would otherwise be judged against that one.
+    nonisolated func layout(itemFrames: [CGRect], appMenuFrames: [CGRect]) -> MenuBarLayout {
+        // Only items that are on some display count: one stray frame parked
+        // off screen (or a stale one from a display just unplugged) mustn't
+        // decide the bar for everyone else.
+        let anchored = itemFrames
+            .filter { $0.width > 0 && $0.height > 0 }
+            .compactMap { frame -> (maxX: CGFloat, display: Display)? in
+                let anchor = CGPoint(x: frame.maxX - 1, y: frame.midY)
+                guard let display = displays.first(where: { $0.bounds.contains(anchor) })
+                else { return nil }
+                return (frame.maxX, display)
+            }
+        guard let display = anchored.max(by: { $0.maxX < $1.maxX })?.display
+        else { return MenuBarLayout(drawable: nil) }
+
+        var drawable = display.drawable
+        // The app's menus win over status items: anything under them is dropped.
+        // Only menus on this same bar count; displays stacked vertically share
+        // x ranges.
+        let appMenusEnd = appMenuFrames
+            .filter { $0.width > 0 && $0.height > 0
+                && $0.midY >= drawable.minY && $0.midY <= drawable.maxY }
+            .map(\.maxX)
+            .max()
+        if let appMenusEnd, appMenusEnd > drawable.minX, appMenusEnd < drawable.maxX {
+            drawable = CGRect(x: appMenusEnd, y: drawable.minY,
+                              width: drawable.maxX - appMenusEnd, height: drawable.height)
+        }
+        return MenuBarLayout(drawable: drawable)
+    }
+}
+
+/// One scan's answer to "where are status items drawn?"
+nonisolated struct MenuBarLayout: Sendable {
+    /// The strip of the bar status items are drawn into, in Accessibility
+    /// coordinates. Nil when no item has a usable position at all.
+    let drawable: CGRect?
+
     /// True when macOS isn't drawing this item where the user could click it.
-    nonisolated func isHidden(_ frame: CGRect) -> Bool {
+    func isHidden(_ frame: CGRect) -> Bool {
         // A switched-off item is collapsed to zero size and parked off screen.
         if frame.width <= 0 || frame.height <= 0 { return true }
+        guard let drawable else { return true }
 
-        // Measure against the display the item is actually on. Falling off every
-        // display means it's been pushed past the end of the bar entirely.
-        guard let display = displays.first(where: { $0.bounds.contains(frame.origin) })
-        else { return true }
-
-        // Otherwise it shows only if it fits entirely inside the drawable strip.
-        let span = CGRect(x: frame.minX, y: display.drawable.minY,
+        // It shows only if it fits entirely inside the drawable strip. Anything
+        // pushed off the bar's display entirely falls outside it too.
+        let span = CGRect(x: frame.minX, y: drawable.minY,
                           width: frame.width, height: 1)
-        return !display.drawable.contains(span)
+        return !drawable.contains(span)
     }
 }

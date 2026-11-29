@@ -15,9 +15,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let stripModel = StripModel()
     private var refreshTimer: Timer?
     private var glyphTimer: Timer?
+    private var glyphTask: Task<Void, Never>?
+    /// Bumped whenever capture stops, so a round still in flight from an
+    /// earlier opening of the strip knows its results are no longer wanted.
+    private var glyphGeneration = 0
     private var hiddenItems: [MenuBarItem] = []
     private var isPanelOpen = false
     private var isScanning = false
+    private var isTrusted = true
     private var hasRequestedScreenRecording = false
     /// Serial, because the scanner's empty-app cache expects one caller.
     private let scanQueue = DispatchQueue(label: "Mezzanine.scan",
@@ -27,9 +32,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// items appear or vanish whenever the frontmost app's menus change width.
     private let refreshInterval: TimeInterval = 2.0
 
+    /// Scanning pauses while nobody can see the menu bar: the displays are
+    /// asleep, or the user has switched to another account. Each scan wakes
+    /// every app that owns a status item, so there's no point doing it then.
+    private var screensAsleep = false
+    private var sessionInactive = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpStatusItem()
         requestAccessibilityPermissionIfNeeded()
+        observeWorkspace()
         startRefreshing()
     }
 
@@ -44,10 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinStatusItemToRightEdge()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = Self.statusItemAutosaveName
-        statusItem.button?.image = NSImage(
-            systemSymbolName: "chevron.left.circle",
-            accessibilityDescription: "Hidden menu bar icons"
-        )
+        statusItem.button?.image = Self.chevronImage
         statusItem.button?.imagePosition = .imageLeading
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusItemClicked)
@@ -55,6 +64,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static let statusItemAutosaveName = "MezzanineControl"
+
+    private static let chevronImage = NSImage(
+        systemSymbolName: "chevron.left.circle",
+        accessibilityDescription: "Hidden menu bar icons"
+    )
+    private static let needsAccessImage = NSImage(
+        systemSymbolName: "exclamationmark.triangle",
+        accessibilityDescription: "Mezzanine needs Accessibility access"
+    )
 
     /// macOS orders status items by a saved preferred position and drops the
     /// leftmost ones first. Ours is the one icon that must never be dropped —
@@ -69,14 +87,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemClicked() {
-        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+        // Control-click is the secondary click for anyone without one set up
+        // on their mouse or trackpad, and the only other way to reach Quit.
+        let event = clickOnButton()
+        let isSecondary = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+        if isSecondary {
             showContextMenu()
         } else {
-            togglePanel()
+            // No click means Full Keyboard Access or VoiceOver pressed it.
+            togglePanel(viaKeyboard: event == nil)
         }
     }
 
+    /// The mouse click that triggered the button's action, if one did.
+    ///
+    /// `NSApp.currentEvent` isn't cleared between events, so a press from the
+    /// keyboard or VoiceOver can still see whatever came last, even an old
+    /// right-click. Only a fresh mouse-up on our own button counts.
+    private func clickOnButton() -> NSEvent? {
+        guard let event = NSApp.currentEvent,
+              event.type == .leftMouseUp || event.type == .rightMouseUp,
+              event.window != nil, event.window === statusItem.button?.window,
+              ProcessInfo.processInfo.systemUptime - event.timestamp < 1
+        else { return nil }
+        return event
+    }
+
     private func showContextMenu() {
+        // The strip and the menu would otherwise overlap, and the strip would
+        // outlive the menu if it's dismissed without choosing anything.
+        closePanel()
+
         let menu = NSMenu()
         menu.addItem(
             withTitle: "Mezzanine \(Bundle.main.shortVersion)",
@@ -94,11 +136,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Panel
 
-    private func togglePanel() {
-        isPanelOpen ? closePanel() : openPanel()
+    private func togglePanel(viaKeyboard: Bool) {
+        isPanelOpen ? closePanel() : openPanel(viaKeyboard: viaKeyboard)
     }
 
-    private func openPanel() {
+    private func openPanel(viaKeyboard: Bool) {
         guard AXIsProcessTrusted() else {
             requestAccessibilityPermissionIfNeeded(force: true)
             return
@@ -106,25 +148,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
 
         // Show what the last scan found rather than blocking on a fresh one;
-        // it's at most a couple of seconds old. This also starts the next scan.
+        // it's at most a couple of seconds old. Kick off a fresh scan too: its
+        // result, and every one after it while the strip is open, replaces the
+        // list in place.
+        stripModel.setItems(hiddenItems)
+        stripModel.openedWithKeyboard = viaKeyboard
+        // Our button is drawn on the menu bar, so its appearance is the bar's.
+        let barAppearance = button.effectiveAppearance
+            .bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+        stripModel.menuBarIsDark = barAppearance == .darkAqua || barAppearance == .vibrantDark
         refresh()
-        stripModel.items = hiddenItems
 
-        let view = OverflowStripView(model: stripModel) { [weak self] item in
-            self?.activate(item)
+        let view = OverflowStripView(model: stripModel) { [weak self] item, cellFrame in
+            self?.activate(item, cellFrame: cellFrame)
         }
-        panel.show(view, below: button) { [weak self] in
+        panel.show(view, below: button, takesKeyboard: viaKeyboard) { [weak self] in
             self?.closePanel()
         }
         isPanelOpen = true
         startGlyphRefresh()
+
+        if viaKeyboard {
+            // Focus moves into the strip, but say what's there too.
+            let count = hiddenItems.count
+            let announcement = count == 0
+                ? "No hidden menu bar icons"
+                : "\(count) hidden menu bar icon\(count == 1 ? "" : "s"). Use the arrow keys to choose one."
+            NSAccessibility.post(element: panel, notification: .announcementRequested, userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ])
+        }
     }
 
     private func closePanel() {
         guard isPanelOpen else { return }
+        // Cleared first: hiding the panel resigns its key status, which calls
+        // back in here.
+        isPanelOpen = false
         stopGlyphRefresh()
         panel.hide()
-        isPanelOpen = false
     }
 
     // MARK: - Glyphs
@@ -143,6 +206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stopGlyphRefresh() {
         glyphTimer?.invalidate()
         glyphTimer = nil
+        glyphTask?.cancel()
+        glyphTask = nil
+        glyphGeneration += 1
     }
 
     /// Asked for on first use rather than at launch, so the prompt has context.
@@ -153,23 +219,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlyphCapture.requestAccess()
     }
 
+    /// One capture round at a time. Under load a round can outlast the timer's
+    /// one-second tick; letting them stack would pile requests onto
+    /// ScreenCaptureKit, slow every round further, and let an older round land
+    /// after a newer one and roll an animated glyph backwards.
     private func captureGlyphs() {
-        guard GlyphCapture.isAuthorized else { return }
+        guard GlyphCapture.isAuthorized, glyphTask == nil else { return }
         let items = stripModel.items
-        Task { [weak self] in
+        let generation = glyphGeneration
+        glyphTask = Task { [weak self] in
             let captured = await GlyphCapture.glyphs(for: items)
-            guard let self, !captured.isEmpty else { return }
-            // Merge rather than replace, so an item that failed this round keeps
-            // the glyph it had instead of flickering back to its app icon.
-            self.stripModel.glyphs.merge(captured) { _, new in new }
+            // A round that outlived the strip it was started for is discarded.
+            guard let self, self.glyphGeneration == generation else { return }
+            self.glyphTask = nil
+            self.stripModel.mergeGlyphs(captured)
         }
     }
 
-    private func activate(_ item: MenuBarItem) {
-        // Build the menu before dismissing the strip, so the click position is
-        // still meaningful when we pop it up.
+    private func activate(_ item: MenuBarItem, cellFrame: CGRect?) {
+        // Build the menu, and work out where it goes, before dismissing the
+        // strip. It drops from under the item's cell, the way a status item's
+        // own menu drops from under the icon. That also means it opens by the strip
+        // for keyboard and VoiceOver users too, wherever the pointer is parked.
         let mirrored = MirroredMenu.build(for: item)
-        let location = NSEvent.mouseLocation
+        let location = cellFrame.flatMap(panel.screenPoint(belowBottomLeftOf:))
+            ?? NSEvent.mouseLocation
         closePanel()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
@@ -188,10 +262,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Refresh
 
     private func startRefreshing() {
+        guard refreshTimer == nil, !screensAsleep, !sessionInactive else { return }
         refresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { _ in
             MainActor.assumeIsolated { self.refresh() }
         }
+        // Lets macOS fold our wake-ups in with others'. A badge that's half a
+        // second late is invisible; the saved wake-ups aren't.
+        timer.tolerance = refreshInterval / 4
+        refreshTimer = timer
+    }
+
+    private func stopRefreshing() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    /// Pauses scanning while the menu bar can't be seen, and rescans straight
+    /// away on the events that actually change what's hidden, rather than
+    /// waiting out the timer.
+    private func observeWorkspace() {
+        let center = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ handler: @escaping @MainActor (AppDelegate) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    handler(self)
+                }
+            }
+        }
+
+        on(NSWorkspace.screensDidSleepNotification) { $0.screensAsleep = true; $0.pause() }
+        on(NSWorkspace.sessionDidResignActiveNotification) { $0.sessionInactive = true; $0.pause() }
+        on(NSWorkspace.screensDidWakeNotification) { $0.screensAsleep = false; $0.startRefreshing() }
+        on(NSWorkspace.sessionDidBecomeActiveNotification) { $0.sessionInactive = false; $0.startRefreshing() }
+
+        // The frontmost app's menus decide how much room status items get, so
+        // a switch is exactly when icons appear or vanish. It also means the
+        // user has moved on (Cmd-Tab doesn't click anywhere), so the strip
+        // goes, the way a menu would.
+        on(NSWorkspace.didActivateApplicationNotification) {
+            $0.closePanel()
+            $0.refreshIfRunning()
+        }
+        // The strip follows the user across Spaces; it shouldn't follow them
+        // into a different Space or a full-screen app.
+        on(NSWorkspace.activeSpaceDidChangeNotification) { $0.closePanel() }
+
+        // A quitting app's icons should leave the badge and strip now, not
+        // whenever the timer next comes round.
+        on(NSWorkspace.didTerminateApplicationNotification) { $0.refreshIfRunning() }
+
+        // A display coming or going moves the menu bar out from under the strip.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.closePanel()
+                self?.refreshIfRunning()
+            }
+        }
+    }
+
+    private func pause() {
+        closePanel()
+        stopRefreshing()
+    }
+
+    /// A one-off scan, unless scanning is paused.
+    private func refreshIfRunning() {
+        guard refreshTimer != nil else { return }
+        refresh()
     }
 
     /// Scans on a background queue. The Accessibility round trips are far too
@@ -199,6 +341,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// full messaging timeout, and there are a lot of processes.
     private func refresh() {
         guard !isScanning else { return }
+
+        // Without Accessibility access every scan comes back empty, which
+        // would read as "nothing hidden". Say what's actually wrong instead.
+        isTrusted = AXIsProcessTrusted()
+        guard isTrusted else {
+            hiddenItems = []
+            updateBadge()
+            closePanel()
+            return
+        }
+
         isScanning = true
 
         let geometry = MenuBarGeometry()
@@ -208,14 +361,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.isScanning = false
                 self.hiddenItems = MenuBarItemScanner.decorate(scanned).filter(\.isHidden)
                 self.updateBadge()
+                // Keep an open strip current: apps launch and quit, and the
+                // frontmost app's menus can change width under it. Glyph
+                // matching uses these frames too, so stale ones would drift.
+                if self.isPanelOpen {
+                    self.stripModel.setItems(self.hiddenItems)
+                }
             }
         }
     }
 
     private func updateBadge() {
         guard let button = statusItem.button else { return }
-        let count = hiddenItems.count
 
+        guard isTrusted else {
+            button.image = Self.needsAccessImage
+            button.title = ""
+            button.toolTip = "Mezzanine needs Accessibility access. Click to grant it."
+            button.appearsDisabled = false
+            return
+        }
+        button.image = Self.chevronImage
+
+        let count = hiddenItems.count
         button.title = count > 0 ? " \(count)" : ""
         button.toolTip = count > 0
             ? "\(count) menu bar icon\(count == 1 ? "" : "s") hidden"
@@ -240,28 +408,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///     print(kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String)' | swift -
     static let axPromptOption = "AXTrustedCheckOptionPrompt"
 
+    /// At launch, macOS's own prompt. On a click while still untrusted, our
+    /// alert alone, which says why we're asking. Prompting there as well
+    /// would stack two dialogs, each with its own way into System Settings.
     private func requestAccessibilityPermissionIfNeeded(force: Bool = false) {
-        let trusted = AXIsProcessTrustedWithOptions(
-            [Self.axPromptOption: true] as CFDictionary
-        )
-        guard !trusted else { return }
+        guard force else {
+            _ = AXIsProcessTrustedWithOptions([Self.axPromptOption: true] as CFDictionary)
+            return
+        }
+        guard !AXIsProcessTrusted() else { return }
 
-        if force {
-            let alert = NSAlert()
-            alert.messageText = "Accessibility access needed"
-            alert.informativeText = """
-                Mezzanine reads the menu bar through the Accessibility API \
-                so it can find icons macOS has hidden and click them for you.
+        let alert = NSAlert()
+        alert.messageText = "Accessibility access needed"
+        alert.informativeText = """
+            Mezzanine reads the menu bar through the Accessibility API \
+            so it can find icons macOS has hidden and click them for you.
 
-                Enable it under Privacy & Security ▸ Accessibility, then reopen the panel.
-                """
-            alert.addButton(withTitle: "Open Settings")
-            alert.addButton(withTitle: "Later")
-            NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn,
-               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            Enable it under Privacy & Security ▸ Accessibility, then reopen the panel.
+            """
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Later")
+
+        // A background app's alert has to activate us to be seen; remember who
+        // had focus so dismissing it doesn't leave the user stranded.
+        let previous = NSWorkspace.shared.frontmostApplication
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        } else {
+            previous?.activate()
         }
     }
 }

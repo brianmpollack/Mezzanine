@@ -43,6 +43,8 @@ enum GlyphCapture {
 
         var result: [String: NSImage] = [:]
         for item in items {
+            // The strip closed mid-round; nobody wants the rest.
+            if Task.isCancelled { return [:] }
             guard let id = windowID(matching: item, in: windowIDs),
                   let window = content.windows.first(where: { $0.windowID == id }),
                   let image = await capture(window)
@@ -55,8 +57,9 @@ enum GlyphCapture {
     // MARK: - Matching items to windows
 
     /// Status item windows sit at the status window level. We only need their
-    /// bounds, which are readable without Screen Recording.
-    private static func statusItemWindowIDs() -> [(id: CGWindowID, centerX: CGFloat)] {
+    /// bounds, which are readable without Screen Recording. Bounds are in the
+    /// same top-left global coordinates as Accessibility frames.
+    private static func statusItemWindowIDs() -> [(id: CGWindowID, bounds: CGRect)] {
         guard let infos = CGWindowListCopyWindowInfo(
             [.optionAll, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return [] }
@@ -65,25 +68,47 @@ enum GlyphCapture {
         return infos.compactMap { info in
             guard (info[kCGWindowLayer as String] as? Int) == statusLevel,
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
-                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let width = bounds["Width"], width > 0
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict),
+                  bounds.width > 0, bounds.height > 0
             else { return nil }
-            return (id, x + width / 2)
+            return (id, bounds)
         }
     }
 
     /// The window is a few points wider than the Accessibility element, but the
     /// two are centered on each other exactly, so match on center x.
+    ///
+    /// Other things live at the status level too. Some utilities (Magnet,
+    /// for one) park a full-screen transparent overlay there, centered on the
+    /// screen's midline, which overflowed items pass right through. So the
+    /// candidate also has to be shaped like this item's window: on the same
+    /// row as the item, about as wide, and no taller than a menu bar.
     private static func windowID(
         matching item: MenuBarItem,
-        in windows: [(id: CGWindowID, centerX: CGFloat)]
+        in windows: [(id: CGWindowID, bounds: CGRect)]
     ) -> CGWindowID? {
         let target = item.frame.midX
-        guard let best = windows.min(by: {
-            abs($0.centerX - target) < abs($1.centerX - target)
-        }), abs(best.centerX - target) <= 4 else { return nil }
+        let scored = windows
+            .filter { couldBeWindow($0.bounds, of: item.frame) }
+            .map { (id: $0.id, distance: abs($0.bounds.midX - target)) }
+        guard let best = scored.min(by: { $0.distance < $1.distance }),
+              best.distance <= 4
+        else { return nil }
         return best.id
     }
+
+    private static func couldBeWindow(_ bounds: CGRect, of itemFrame: CGRect) -> Bool {
+        let shortEnough = bounds.height <= maxStatusWindowHeight
+        let narrowEnough = bounds.width <= itemFrame.width + maxExtraWidth
+        let sameRow = bounds.minY <= itemFrame.midY && bounds.maxY >= itemFrame.midY
+        return shortEnough && narrowEnough && sameRow
+    }
+
+    /// Taller than any menu bar, notched or not.
+    private static let maxStatusWindowHeight: CGFloat = 60
+    /// How much wider than its Accessibility element a status window may be.
+    private static let maxExtraWidth: CGFloat = 24
 
     // MARK: - Capture
 
@@ -103,8 +128,9 @@ enum GlyphCapture {
 
         // The window is padded well beyond the glyph. Trim to the drawn pixels
         // so it can be sized like a native menu bar image instead of shrinking
-        // to fit its own empty margins.
-        let trimmed = trimToContent(cgImage) ?? cgImage
+        // to fit its own empty margins. Nothing drawn at all means there's no
+        // glyph to show; the strip's app icon beats an empty cell.
+        guard let trimmed = trimToContent(cgImage) else { return nil }
         let size = NSSize(width: CGFloat(trimmed.width) / scale,
                           height: CGFloat(trimmed.height) / scale)
         let image = NSImage(cgImage: trimmed, size: size)
@@ -119,18 +145,24 @@ enum GlyphCapture {
         let width = image.width, height = image.height
         guard width > 0, height > 0 else { return nil }
 
-        var alpha = [UInt8](repeating: 0, count: width * height)
+        // Let the context own its pixel buffer. Handing it `&array` would give
+        // it a pointer that's only valid for the initializer call, which the
+        // draw below would then write through.
         guard let context = CGContext(
-            data: &alpha, width: width, height: height,
-            bitsPerComponent: 8, bytesPerRow: width,
+            data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceGray(),
             bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
         ) else { return nil }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return nil }
+        // Rows may be padded for alignment, so step by the real stride.
+        let bytesPerRow = context.bytesPerRow
+        let alpha = data.bindMemory(to: UInt8.self, capacity: bytesPerRow * height)
 
         var minX = width, maxX = -1, minY = height, maxY = -1
         for y in 0..<height {
-            let row = y * width
+            let row = y * bytesPerRow
             for x in 0..<width where alpha[row + x] > 8 {
                 if x < minX { minX = x }
                 if x > maxX { maxX = x }
