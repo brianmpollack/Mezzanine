@@ -23,6 +23,40 @@ unaltered, while those say Apple vouched for it.
 
 ---
 
+## 1.1.1 (29 November 2026)
+
+Two follow-ups found while testing 1.1 on a real menu bar. VoiceOver now knows
+which icon in the strip is selected: the selected cell carries the "selected"
+trait and VoiceOver's cursor follows it as the arrow keys move. Locking the
+screen closes the strip and pauses scanning, as display sleep already did.
+
+Developer ID signed, notarized and stapled. Verified from a quarantined copy.
+
+| | |
+|---|---|
+| Marketing version | 1.1.1 |
+| Build | 4 |
+| Minimum macOS | 26.0 |
+| File | `Mezzanine-1.1.1.dmg` (1.7 MB) |
+
+**Hashes**
+
+```
+DMG  sha256  1b5e0983185a4714cd95ee4c0de9e0257dfd80f23b4d5eaf098eae185b5f2560
+DMG  cdhash  593b1c5016a6faa535be4962b236298bf264231f
+app  cdhash  88df64468486529f48c6fa376ce19959ae30fa5e
+```
+
+**Notarization:** two submissions, because the app and the disk image are
+separate artifacts:
+
+```
+949713cd-d78d-4f2e-98ef-6383e1ae82bd   Mezzanine.zip   Accepted   app
+2cebca41-1472-452f-b01a-8dc2304bf0c6   Mezzanine-1.1.1.dmg   Accepted   shipped
+```
+
+Signature timestamps: app `2026-11-29 10:48:06`, DMG `2026-11-29 10:48:29`.
+
 ## 1.1 (29 November 2026)
 
 Fixes from a full review of 1.0. Hidden icons are detected more reliably:
