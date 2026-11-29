@@ -349,6 +349,19 @@ The profile is named **`mezzanine-api`**, which is what `release.sh` looks for;
 `NOTARY_PROFILE` in the environment overrides it. Stored once, it persists — this
 is not a per-release step.
 
+**When the keychain is out of reach.** A process launched by launchd (the
+agent-ui daemon, for one) can run `store-credentials`, see "Success.
+Credentials validated.", and still not find the profile a moment later: it
+can't read the keychain notarytool saves to. Skip the profile and pass the API
+key directly; `release.sh` then uses `--key`/`--key-id`/`--issuer` everywhere:
+
+```
+NOTARY_KEY_ID=<key id> NOTARY_ISSUER=<issuer uuid> scripts/release.sh
+```
+
+The key file defaults to `~/.appstoreconnect/private_keys/AuthKey_<key id>.p8`;
+`NOTARY_KEY` overrides the path.
+
 **Not `notary`.** `store-credentials` reports success while leaving an older
 item of the same name in place, and notarytool then keeps authenticating with
 the stale one. The symptom is a 401 naming appleid.apple.com even though the key

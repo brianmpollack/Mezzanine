@@ -47,6 +47,26 @@ SIGNING_CONFIG="Signing.local.xcconfig"
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
 fail() { printf '\n\033[31mERROR: %s\033[0m\n' "$1" >&2; exit 1; }
 
+# How notarytool authenticates. Normally the keychain profile above. A process
+# that can't reach the login keychain (a launchd agent, some sandboxes: the
+# profile saves without complaint and then can't be read back) can hand over an
+# App Store Connect API key directly instead:
+#
+#   NOTARY_KEY_ID=XXXXXXXXXX NOTARY_ISSUER=<issuer-uuid> scripts/release.sh
+#
+# The key file defaults to where notarytool and altool look for it anyway;
+# NOTARY_KEY overrides the path.
+if [[ -n "${NOTARY_KEY_ID:-}" ]]; then
+    [[ -n "${NOTARY_ISSUER:-}" ]] || fail "NOTARY_KEY_ID is set but NOTARY_ISSUER isn't"
+    NOTARY_KEY="${NOTARY_KEY:-$HOME/.appstoreconnect/private_keys/AuthKey_$NOTARY_KEY_ID.p8}"
+    [[ -f "$NOTARY_KEY" ]] || fail "no API key at $NOTARY_KEY"
+    NOTARY_AUTH=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+    NOTARY_SOURCE="API key $NOTARY_KEY_ID"
+else
+    NOTARY_AUTH=(--keychain-profile "$NOTARY_PROFILE")
+    NOTARY_SOURCE="profile $NOTARY_PROFILE"
+fi
+
 SKIP_NOTARIZE=false
 STAPLE_ONLY=false
 SUBMISSION_ID=""
@@ -193,9 +213,9 @@ if (( $(wc -l <<<"$TEAM_CERTS") > 1 )); then
 fi
 
 if [[ "$SKIP_NOTARIZE" == false ]]; then
-    if ! xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
+    if ! xcrun notarytool history "${NOTARY_AUTH[@]}" >/dev/null 2>&1; then
         cat >&2 <<EOS
-No notarization credentials stored under the profile "$NOTARY_PROFILE".
+No working notarization credentials ($NOTARY_SOURCE).
 
 Preferred: an App Store Connect API key (Users and Access ▸ Integrations ▸
 Keys, Team Keys tab, Developer role or above). It belongs to the team rather
@@ -212,12 +232,17 @@ to be prompted, rather than putting the secret in your shell history:
   xcrun notarytool store-credentials "$NOTARY_PROFILE" \\
       --apple-id "<the Apple ID on team $TEAM_ID>" --team-id "$TEAM_ID"
 
+If store-credentials reports success but this check still fails, this process
+can't read the keychain. Pass the API key directly instead:
+
+  NOTARY_KEY_ID=XXXXXXXXXX NOTARY_ISSUER=<issuer-uuid> scripts/release.sh
+
 Or run with --skip-notarize to produce a Developer ID signed build that isn't
 notarized, and so isn't fit to distribute.
 EOS
         exit 1
     fi
-    echo "  ✓ notarization credentials ($NOTARY_PROFILE)"
+    echo "  ✓ notarization credentials ($NOTARY_SOURCE)"
 
     # A notarized artifact can never be reproduced: signing stamps a fresh
     # timestamp and Apple issues a ticket for those exact bytes. So an archived
@@ -321,7 +346,7 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
         # between. `submit --wait` only prints it to stdout, so a run that died
         # mid-wait used to take the only handle on a finished scan with it.
         SUBMIT_OUTPUT="$(xcrun notarytool submit "$ZIP" \
-            --keychain-profile "$NOTARY_PROFILE" 2>&1)" \
+            "${NOTARY_AUTH[@]}" 2>&1)" \
             || { sed 's/^/  /' <<<"$SUBMIT_OUTPUT"; fail "upload failed"; }
         sed 's/^/  /' <<<"$SUBMIT_OUTPUT"
 
@@ -334,7 +359,7 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
 
         step "Waiting for Apple's verdict (usually a few minutes)"
         if ! xcrun notarytool wait "$SUBMISSION_ID" \
-                --keychain-profile "$NOTARY_PROFILE"; then
+                "${NOTARY_AUTH[@]}"; then
             cat >&2 <<EOS
 
 Lost contact with Apple while waiting. The scan itself is unaffected — it runs
@@ -352,7 +377,7 @@ EOS
     # one has yet to ask.
     step "Checking the verdict"
     INFO="$(xcrun notarytool info "$SUBMISSION_ID" \
-        --keychain-profile "$NOTARY_PROFILE" 2>&1)" \
+        "${NOTARY_AUTH[@]}" 2>&1)" \
         || { sed 's/^/  /' <<<"$INFO"; fail "couldn't read submission $SUBMISSION_ID"; }
     sed 's/^/  /' <<<"$INFO"
 
@@ -362,7 +387,7 @@ EOS
 
 Apple returned "$STATUS", not Accepted. The reasons:
 
-  xcrun notarytool log $SUBMISSION_ID --keychain-profile $NOTARY_PROFILE
+  xcrun notarytool log $SUBMISSION_ID ${NOTARY_AUTH[*]}
 EOS
         exit 1
     fi
@@ -404,7 +429,7 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
 
     step "Notarizing DMG"
     DMG_OUTPUT="$(xcrun notarytool submit "$DMG" \
-        --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)" \
+        "${NOTARY_AUTH[@]}" --wait 2>&1)" \
         || { sed 's/^/  /' <<<"$DMG_OUTPUT"; fail "DMG notarization failed"; }
     sed 's/^/  /' <<<"$DMG_OUTPUT"
 
