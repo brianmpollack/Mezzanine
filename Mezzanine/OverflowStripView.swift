@@ -69,6 +69,9 @@ struct OverflowStripView: View {
     @State private var selectedID: String?
     @State private var cellFrames: [String: CGRect] = [:]
     @FocusState private var isFocused: Bool
+    /// Where VoiceOver's cursor is. Kept on the keyboard selection, so moving
+    /// it with the arrows reads each item out as it's reached.
+    @AccessibilityFocusState private var voiceOverFocus: String?
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -93,6 +96,7 @@ struct OverflowStripView: View {
                     .frame(width: stripWidth, height: Self.barHeight)
                     .onChange(of: selectedID) { _, id in
                         if let id { scroller.scrollTo(id) }
+                        voiceOverFocus = id
                     }
                 }
             }
@@ -192,6 +196,10 @@ struct OverflowStripView: View {
         }
         .help(helpText(for: item))
         .accessibilityLabel(accessibilityLabel(for: item))
+        // Return opens the selected item, so VoiceOver has to be able to say
+        // which one that is.
+        .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
+        .accessibilityFocused($voiceOverFocus, equals: item.id)
     }
 
     /// What VoiceOver reads for a cell. Sighted users can tell two items from

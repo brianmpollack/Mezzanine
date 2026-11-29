@@ -31,7 +31,9 @@ width. Each cell is as wide as its item is on the menu bar, not as wide as the
 latest capture, so animated glyphs don't make it shift. Escape closes it.
 Opened from the keyboard or VoiceOver it also takes key status: arrows choose,
 Return opens, and Command shortcuts close it rather than reaching Mezzanine's
-own menu. Opened with a click it leaves the keyboard with the app in front.
+own menu. The selected cell carries the accessibility "selected" trait and
+VoiceOver's cursor follows it. Opened with a click it leaves the keyboard with
+the app in front.
 
 **`AppDelegate`** — status item, badge, background scanning.
 
@@ -141,8 +143,12 @@ one slow reply doesn't make the badge or the strip flicker.
 
 Scans run every 2 seconds with a quarter of that as timer tolerance, and also
 immediately on an app switch (the frontmost app's menus decide how much room
-status items get) and on an app quitting. Scanning stops entirely while the
-displays sleep or the user is switched out, and resumes with a fresh scan.
+status items get) and on an app quitting. Scanning stops entirely, and the
+strip closes, while the displays sleep, the screen is locked, or the user is
+switched out, and resumes with a fresh scan. Locking needs its own signal: the
+displays stay on for a while and the session stays active, so it's the
+distributed `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` pair,
+which has no NSWorkspace equivalent.
 
 ### The cost of moving it off the main thread
 

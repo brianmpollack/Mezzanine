@@ -33,9 +33,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let refreshInterval: TimeInterval = 2.0
 
     /// Scanning pauses while nobody can see the menu bar: the displays are
-    /// asleep, or the user has switched to another account. Each scan wakes
-    /// every app that owns a status item, so there's no point doing it then.
+    /// asleep, the screen is locked, or the user has switched to another
+    /// account. Each scan wakes every app that owns a status item, so there's
+    /// no point doing it then.
     private var screensAsleep = false
+    private var screenLocked = false
     private var sessionInactive = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -262,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Refresh
 
     private func startRefreshing() {
-        guard refreshTimer == nil, !screensAsleep, !sessionInactive else { return }
+        guard refreshTimer == nil, !screensAsleep, !screenLocked, !sessionInactive else { return }
         refresh()
         let timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { _ in
             MainActor.assumeIsolated { self.refresh() }
@@ -296,6 +298,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         on(NSWorkspace.sessionDidResignActiveNotification) { $0.sessionInactive = true; $0.pause() }
         on(NSWorkspace.screensDidWakeNotification) { $0.screensAsleep = false; $0.startRefreshing() }
         on(NSWorkspace.sessionDidBecomeActiveNotification) { $0.sessionInactive = false; $0.startRefreshing() }
+
+        // Locking keeps the displays on for a while and the session active, so
+        // neither of the above fires. Without this the strip stays open behind
+        // the lock screen and is still there, stale, after unlocking.
+        // There's no NSWorkspace notification for it; these distributed ones
+        // are what the system posts.
+        let distributed = DistributedNotificationCenter.default()
+        distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"),
+                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.screenLocked = true
+                self?.pause()
+            }
+        }
+        distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
+                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.screenLocked = false
+                self?.startRefreshing()
+            }
+        }
 
         // The frontmost app's menus decide how much room status items get, so
         // a switch is exactly when icons appear or vanish. It also means the
