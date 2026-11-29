@@ -71,6 +71,9 @@ the app has since rebuilt still works. Scanning pauses while the displays
 sleep. The app icon's shadows now fall below the artwork.
 
 Developer ID signed, notarized and stapled. Verified from a quarantined copy.
+Never published: testing on a real menu bar turned up the two follow-ups in
+1.1.1, which superseded it the same day. The artifact is kept locally under
+`dist/superseded/1.1/`, since it can't be reproduced.
 
 | | |
 |---|---|

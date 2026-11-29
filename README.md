@@ -6,7 +6,7 @@
 
 **Reach the menu bar icons macOS is hiding.**
 
-[![Download](https://img.shields.io/badge/download-1.0-blue)](../../releases/latest)
+[![Download](https://img.shields.io/badge/download-1.1.1-blue)](../../releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/macOS-26.0%2B-lightgrey)](#requirements)
 
@@ -55,7 +55,7 @@ usable one without touching your layout.
 
 ## Install
 
-1. Download `Mezzanine-1.0.dmg` from the [latest release](../../releases/latest).
+1. Download `Mezzanine-1.1.1.dmg` from the [latest release](../../releases/latest).
 2. Drag Mezzanine to Applications and launch it.
 3. Grant **Accessibility** when prompted.
 
@@ -63,9 +63,9 @@ The app is signed with a Developer ID and notarized by Apple, so it opens
 without a Gatekeeper warning. To confirm you have an untampered build:
 
 ```sh
-shasum -a 256 Mezzanine-1.0.dmg
-spctl -a -vvv -t open --context context:primary-signature Mezzanine-1.0.dmg
-xcrun stapler validate Mezzanine-1.0.dmg
+shasum -a 256 Mezzanine-1.1.1.dmg
+spctl -a -vvv -t open --context context:primary-signature Mezzanine-1.1.1.dmg
+xcrun stapler validate Mezzanine-1.1.1.dmg
 ```
 
 The last two should report `accepted / Notarized Developer ID` and a valid
