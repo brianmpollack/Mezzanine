@@ -71,6 +71,30 @@ overlay there, centered on the screen's midline, which overflowed items pass
 through), so a candidate also has to be bar-height, about the item's width, and
 on the item's row.
 
+**Fitting isn't the same as being drawn.** macOS 26 can leave an item undrawn
+in a slot that fits comfortably right of the notch, with an empty gap where the
+icon should be. Seen with Amphetamine: frame 866-899, drawable region starting
+at 848, a Live Activity pill to its right, nothing drawn. No geometric rule
+explained it, so the scanner also asks the window server: an item whose status
+window has `kCGWindowIsOnscreen` false is hidden whatever its frame says. That
+key, like the bounds, is readable without Screen Recording. The check only
+applies while at least one item's window is on screen, because an auto-hidden
+bar or a full-screen app may take every status window off screen at once, and
+then the geometry decides alone.
+
+On macOS 26 every status item window is owned by **Control Center**, whichever
+app the item belongs to, so windows can't be matched to items by owner PID.
+Position (the center-x match below) is the only link.
+
+**Live Activities overflow into a pill.** macOS 26 shows Live Activities (a
+timer mirrored from the phone) as Control Center status items, each in a slot
+whose identifier is the iOS app's bundle ID plus `.liveActivity`. When that
+slot doesn't fit, Control Center draws the activity again as a pill further
+right, identified `com.apple.ControlCenter.overflow.liveActivity`, with the
+activity's name as its description. The hidden slot is then a duplicate of
+something already on the bar, so the scanner drops it when a pill carries the
+same description.
+
 **An app's own menus win over status items.** When the frontmost app's menus
 run long enough to reach the status area, macOS stops drawing the items they
 cover, and those items keep positions that look on screen. So the drawable
@@ -130,7 +154,8 @@ processes never answer at all and burned the full 500ms messaging timeout each.
 Now ~**20ms** steady state: skip `.prohibited` processes (verified no status
 item owner is one), a 0.1s timeout on every read, cache apps that report no
 extras bar with staggered re-checks, and run the whole thing off the main
-thread.
+thread. The window server listing used to check which items are actually drawn
+adds about 4ms (one `CGWindowListCopyWindowInfo` call, ~190 windows).
 
 The cache records a definite "no extras bar" straight away. A timeout isn't an
 answer: it stands in with that app's last good reading for up to two scans

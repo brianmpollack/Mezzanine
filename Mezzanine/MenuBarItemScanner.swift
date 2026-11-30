@@ -209,10 +209,23 @@ enum MenuBarItemScanner {
             appMenuFrames: geometry.menuBarOwner.map(appMenuFrames(of:)) ?? []
         )
 
+        // Fitting in the drawable strip is necessary but not sufficient: macOS
+        // sometimes leaves an item undrawn in a slot that fits, with an empty
+        // gap where it should be. The window server knows which status windows
+        // it's compositing, so an item whose window is off screen is hidden
+        // wherever its frame says it is.
+        //
+        // That only counts while the bar itself is drawn. When it isn't (an
+        // auto-hidden bar, a full-screen app) every window may be off screen,
+        // and the geometry alone has to decide.
+        let windows = StatusItemWindow.all()
+        let isDrawn = found.map { StatusItemWindow.matching($0.frame, in: windows)?.isOnscreen }
+        let barIsDrawn = isDrawn.contains(true)
+
         var items: [ScannedItem] = []
         var identifiers = lastIdentifiers.withLock { $0 }
-        for item in found {
-            let hidden = layout.isHidden(item.frame)
+        for (item, drawn) in zip(found, isDrawn) {
+            let hidden = layout.isHidden(item.frame) || (barIsDrawn && drawn == false)
 
             // Control Center keeps a pool of zero-sized placeholders for
             // modules the user has switched off. Those aren't overflow, but a
@@ -238,7 +251,51 @@ enum MenuBarItemScanner {
             )
         }
         lastIdentifiers.withLock { $0 = identifiers.filter { live.contains($0.key) } }
-        return items
+        return droppingRelocatedLiveActivities(items)
+    }
+
+    /// Control Center draws a Live Activity (a timer mirrored from the phone,
+    /// say) in a slot of its own. When that slot is one of the items that
+    /// didn't fit, it shows the same activity again as a pill further right,
+    /// which carries this identifier and the activity's name as its
+    /// description. The hidden slot isn't out of reach then: listing it would
+    /// put something already on the bar in the strip, and count it in the
+    /// badge.
+    nonisolated private static let overflowLiveActivityID = "com.apple.ControlCenter.overflow.liveActivity"
+
+    /// Drops hidden Live Activity slots that an overflow pill is showing.
+    /// A pill that is itself hidden still stands in for its slot, so the
+    /// activity is listed once, as the pill.
+    nonisolated private static func droppingRelocatedLiveActivities(_ items: [ScannedItem]) -> [ScannedItem] {
+        func isSlot(_ identifier: String?) -> Bool {
+            guard let identifier else { return false }
+            return identifier.hasSuffix(".liveActivity") && identifier != overflowLiveActivityID
+        }
+        let hiddenSlots = items.filter { $0.isHidden && isSlot($0.identifier) }
+        guard !hiddenSlots.isEmpty else { return items }
+
+        // Identifiers were only read for hidden items, so the pills on the bar
+        // are found here, among the slots' owner's (Control Center's) items.
+        let owners = Set(hiddenSlots.map(\.processIdentifier))
+        let pills = items.filter { item in
+            guard owners.contains(item.processIdentifier),
+                  item.frame.width > 0, item.frame.height > 0
+            else { return false }
+            let identifier = item.isHidden
+                ? item.identifier
+                : copyAttribute(item.element, kAXIdentifierAttribute) as String?
+            return identifier == overflowLiveActivityID
+        }
+        let shown = Set(pills.compactMap { copyAttribute($0.element, kAXDescriptionAttribute) as String? }
+            .filter { !$0.isEmpty })
+        guard !shown.isEmpty else { return items }
+
+        return items.filter { item in
+            guard item.isHidden, isSlot(item.identifier),
+                  let name = copyAttribute(item.element, kAXDescriptionAttribute) as String?
+            else { return true }
+            return !shown.contains(name)
+        }
     }
 
     /// Each app's item identifiers by position, as last read. The identifier
@@ -459,6 +516,81 @@ enum MenuBarItemScanner {
         else { return nil }
         return value as? T
     }
+}
+
+/// A window at the status window level, as the window server lists it. Each
+/// status item is drawn from one; on macOS 26 they're all owned by Control
+/// Center, whichever app the item belongs to, so they're matched to items by
+/// position rather than by owner.
+///
+/// Bounds and on-screen state are readable without Screen Recording (only
+/// window titles are withheld), and bounds are in the same top-left global
+/// coordinates as Accessibility frames.
+nonisolated struct StatusItemWindow: Sendable {
+    let id: CGWindowID
+    let bounds: CGRect
+    /// Whether the window server is compositing it. False for a hidden item,
+    /// whose window keeps a live backing store but isn't drawn.
+    let isOnscreen: Bool
+
+    static func all() -> [StatusItemWindow] {
+        guard let infos = CGWindowListCopyWindowInfo(
+            [.optionAll, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return [] }
+
+        let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+        return infos.compactMap { info in
+            guard (info[kCGWindowLayer as String] as? Int) == statusLevel,
+                  let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict),
+                  bounds.width > 0, bounds.height > 0
+            else { return nil }
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            return StatusItemWindow(id: id, bounds: bounds, isOnscreen: isOnscreen)
+        }
+    }
+
+    /// The window drawing the item at `itemFrame`, or nil if none matches.
+    ///
+    /// The window is a few points wider than the Accessibility element, but the
+    /// two are centered on each other exactly, so match on center x.
+    ///
+    /// Other things live at the status level too. Some utilities (Magnet,
+    /// for one) park a full-screen transparent overlay there, centered on the
+    /// screen's midline, which overflowed items pass right through. So the
+    /// candidate also has to be shaped like this item's window: on the same
+    /// row as the item, about as wide, and no taller than a menu bar.
+    static func matching(_ itemFrame: CGRect, in windows: [StatusItemWindow]) -> StatusItemWindow? {
+        // A switched-off item has no size and no window of its own.
+        guard itemFrame.width > 0, itemFrame.height > 0 else { return nil }
+        let target = itemFrame.midX
+        let scored = windows
+            .filter { couldBeWindow($0.bounds, of: itemFrame) }
+            .map { (window: $0, distance: abs($0.bounds.midX - target)) }
+        // On a tie, the window that's drawn: a stray undrawn one shouldn't
+        // get a visible item counted as hidden.
+        guard let best = scored.min(by: { a, b in
+                  a.distance != b.distance
+                      ? a.distance < b.distance
+                      : a.window.isOnscreen && !b.window.isOnscreen
+              }),
+              best.distance <= 4
+        else { return nil }
+        return best.window
+    }
+
+    private static func couldBeWindow(_ bounds: CGRect, of itemFrame: CGRect) -> Bool {
+        let shortEnough = bounds.height <= maxStatusWindowHeight
+        let narrowEnough = bounds.width <= itemFrame.width + maxExtraWidth
+        let sameRow = bounds.minY <= itemFrame.midY && bounds.maxY >= itemFrame.midY
+        return shortEnough && narrowEnough && sameRow
+    }
+
+    /// Taller than any menu bar, notched or not.
+    private static let maxStatusWindowHeight: CGFloat = 60
+    /// How much wider than its Accessibility element a status window may be.
+    private static let maxExtraWidth: CGFloat = 24
 }
 
 /// Describes the strip of menu bar that macOS will actually draw status items

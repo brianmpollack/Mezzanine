@@ -118,8 +118,10 @@ Two findings worth knowing if you're reading the code:
 isn't drawing. On a notched display only the run that fits entirely inside
 `auxiliaryTopRightArea` gets drawn; everything else is assigned coordinates
 stretching left through the notch and quietly not rendered. Containment in the
-drawable region is the only reliable test — and it has to be computed per
-display, since a monitor placed left of the primary has negative x.
+drawable region is the first test — and it has to be computed per
+display, since a monitor placed left of the primary has negative x. It isn't
+the last: macOS sometimes leaves an item undrawn in a slot that fits, so an
+item whose window the window server reports as off screen counts as hidden too.
 
 **Scanning is a performance problem.** A naïve full scan took **2143 ms**, of
 which 1991 ms was asking the ~120 running processes that have no status items at
