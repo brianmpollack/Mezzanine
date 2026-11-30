@@ -23,6 +23,45 @@ unaltered, while those say Apple vouched for it.
 
 ---
 
+## 1.1.2 (30 November 2026)
+
+Hidden icons are found that 1.1.1 missed: macOS 26 can leave an icon undrawn
+in a slot that fits beside the notch (Amphetamine, with an empty gap where its
+icon belongs), so Mezzanine now also asks the window server which icons it is
+drawing. A Live Activity that overflowed is no longer listed twice. Mirrored
+menus show custom views and headers as grayed-out labels instead of dead
+entries, keep unreadable submenus as submenus, and hide Option alternates until
+Option is held. Clicking the chevron closes an open strip, the keyboard
+selection survives items leaving the strip, and Quit is reachable from
+VoiceOver. Plus fixes from a full review of the scanner and release script.
+
+Developer ID signed, notarized and stapled. Verified from a quarantined copy.
+
+| | |
+|---|---|
+| Marketing version | 1.1.2 |
+| Build | 5 |
+| Minimum macOS | 26.0 |
+| File | `Mezzanine-1.1.2.dmg` (1.7 MB) |
+
+**Hashes**
+
+```
+DMG  sha256  fb9a1f76a7fef491db4e153c0559dd738eb170c7abe54f0341c33375eb18b17e
+DMG  cdhash  384286782b19c89a75d1de1df4ebf0495d3a4cb9
+app  cdhash  7c183ea94504f7881b7f4ffbd1415b2109354b55
+```
+
+**Notarization:** two submissions, because the app and the disk image are
+separate artifacts:
+
+```
+3e3e74d2-e86b-4e98-8d01-c77edd61e82f   Mezzanine.zip   Accepted   app
+a5a2c039-81f7-4167-b187-7b00ec267bb2   Mezzanine-1.1.2.dmg   Accepted   shipped
+```
+
+Signature timestamps: app `2026-11-30 12:49:03`, DMG `2026-11-30 12:49:31`.
+
 ## 1.1.1 (29 November 2026)
 
 Two follow-ups found while testing 1.1 on a real menu bar. VoiceOver now knows
