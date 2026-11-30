@@ -350,8 +350,10 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
             || { sed 's/^/  /' <<<"$SUBMIT_OUTPUT"; fail "upload failed"; }
         sed 's/^/  /' <<<"$SUBMIT_OUTPUT"
 
-        SUBMISSION_ID="$(grep -m1 -E '^[[:space:]]*id:' <<<"$SUBMIT_OUTPUT" \
-            | awk '{print $2}')"
+        # awk rather than grep: under `pipefail` a grep that matches nothing
+        # fails the whole assignment and `set -e` ends the run on the spot,
+        # silently, before the check below can say what's wrong.
+        SUBMISSION_ID="$(awk '/^[[:space:]]*id:/ { print $2; exit }' <<<"$SUBMIT_OUTPUT")"
         [[ -n "$SUBMISSION_ID" ]] || fail "no submission id in notarytool output"
 
         echo "$SUBMISSION_ID" > "$SUBMISSION_FILE"
@@ -360,6 +362,14 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
         step "Waiting for Apple's verdict (usually a few minutes)"
         if ! xcrun notarytool wait "$SUBMISSION_ID" \
                 "${NOTARY_AUTH[@]}"; then
+            # The resume has to authenticate the same way this run did.
+            RESUME_ENV=""
+            if [[ -n "${NOTARY_KEY_ID:-}" ]]; then
+                RESUME_ENV="$(printf 'NOTARY_KEY_ID=%q NOTARY_ISSUER=%q NOTARY_KEY=%q ' \
+                    "$NOTARY_KEY_ID" "$NOTARY_ISSUER" "$NOTARY_KEY")"
+            elif [[ "$NOTARY_PROFILE" != mezzanine-api ]]; then
+                RESUME_ENV="$(printf 'NOTARY_PROFILE=%q ' "$NOTARY_PROFILE")"
+            fi
             cat >&2 <<EOS
 
 Lost contact with Apple while waiting. The scan itself is unaffected — it runs
@@ -367,7 +377,7 @@ on their side and finishes whether or not anything is listening.
 
 Resume once, without rebuilding or resubmitting:
 
-  scripts/release.sh --staple-only $SUBMISSION_ID
+  ${RESUME_ENV}scripts/release.sh --staple-only $SUBMISSION_ID
 EOS
             exit 1
         fi
@@ -381,7 +391,7 @@ EOS
         || { sed 's/^/  /' <<<"$INFO"; fail "couldn't read submission $SUBMISSION_ID"; }
     sed 's/^/  /' <<<"$INFO"
 
-    STATUS="$(grep -m1 -E '^[[:space:]]*status:' <<<"$INFO" | sed 's/.*status: //')"
+    STATUS="$(awk '/^[[:space:]]*status:/ { sub(/.*status: /, ""); print; exit }' <<<"$INFO")"
     if [[ "$STATUS" != "Accepted" ]]; then
         cat >&2 <<EOS
 
@@ -433,14 +443,15 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
         || { sed 's/^/  /' <<<"$DMG_OUTPUT"; fail "DMG notarization failed"; }
     sed 's/^/  /' <<<"$DMG_OUTPUT"
 
-    DMG_STATUS="$(grep -E '^[[:space:]]*status:' <<<"$DMG_OUTPUT" \
-        | tail -1 | sed 's/.*status: //')"
+    # The last status line is the verdict; earlier ones are progress.
+    DMG_STATUS="$(awk '/^[[:space:]]*status:/ { s = $0 } END { sub(/.*status: /, "", s); print s }' <<<"$DMG_OUTPUT")"
     [[ "$DMG_STATUS" == "Accepted" ]] || fail "Apple returned \"$DMG_STATUS\" for the DMG"
 
     # Kept for the record below. The app and the DMG are separate submissions,
     # so RELEASES.md has to name both to be a complete account of a release.
-    DMG_SUBMISSION_ID="$(grep -m1 -E '^[[:space:]]*id:' <<<"$DMG_OUTPUT" \
-        | awk '{print $2}')"
+    # Only for the record: a missing id mustn't stop a run Apple has already
+    # accepted, before the DMG is stapled and archived.
+    DMG_SUBMISSION_ID="$(awk '/^[[:space:]]*id:/ { print $2; exit }' <<<"$DMG_OUTPUT")"
 
     step "Stapling DMG"
     xcrun stapler staple "$DMG" | sed 's/^/  /'
@@ -521,7 +532,7 @@ if [[ "$SKIP_NOTARIZE" == false ]]; then
     }
     cat <<EOS
 
-## $VERSION — $(date '+%d %B %Y' | sed 's/^0//')
+## $VERSION ($(date '+%d %B %Y' | sed 's/^0//'))
 
 | | |
 |---|---|
@@ -538,7 +549,7 @@ DMG  cdhash  $(awk -F= '/^CDHash=/ { print $2 }' <<<"$DMG_SIG")
 app  cdhash  $(awk -F= '/^CDHash=/ { print $2 }' <<<"$APP_SIG")
 \`\`\`
 
-**Notarization** — two submissions, because the app and the disk image are
+**Notarization:** two submissions, because the app and the disk image are
 separate artifacts:
 
 \`\`\`

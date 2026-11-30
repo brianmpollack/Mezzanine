@@ -88,8 +88,11 @@ enum MenuBarItemScanner {
     // `nonisolated` — safely, because each one below is either immutable or
     // locked.
 
-    /// Our own status item, so we never list ourselves.
+    /// Our own status item, so we never list ourselves: this process, and
+    /// another copy of the app if one's running. By bundle ID only when there
+    /// is one, or every unbundled process with a status item would match.
     nonisolated private static let ownBundleID = Bundle.main.bundleIdentifier
+    nonisolated private static let ownPID = ProcessInfo.processInfo.processIdentifier
 
     /// Asking an app that has no menu bar extras still costs a full round trip,
     /// and on a typical Mac that's ~120 of the ~130 running processes — the bulk
@@ -148,7 +151,8 @@ enum MenuBarItemScanner {
         for app in NSWorkspace.shared.runningApplications {
             // Background-only processes can't put anything in the menu bar.
             guard app.activationPolicy != .prohibited else { continue }
-            guard app.bundleIdentifier != ownBundleID else { continue }
+            guard app.processIdentifier != ownPID else { continue }
+            if let ownBundleID, app.bundleIdentifier == ownBundleID { continue }
 
             let pid = app.processIdentifier
             live.insert(pid)
@@ -159,6 +163,7 @@ enum MenuBarItemScanner {
             }
 
             let isControlCenter = app.bundleIdentifier == "com.apple.controlcenter"
+            let isYoung = app.launchDate.map { now.timeIntervalSince($0) < launchGracePeriod } ?? false
             switch readItems(of: pid, isControlCenter: isControlCenter) {
             case .items(let items):
                 empty[pid] = nil
@@ -169,7 +174,6 @@ enum MenuBarItemScanner {
             case .noItems:
                 good[pid] = nil
                 silent[pid] = nil
-                let isYoung = app.launchDate.map { now.timeIntervalSince($0) < launchGracePeriod } ?? false
                 // Seed the counter randomly so the re-checks spread across
                 // scans instead of every empty app coming due on the same one.
                 empty[pid] = isYoung ? nil : Int.random(in: 0..<recheckAfterScans)
@@ -182,6 +186,13 @@ enum MenuBarItemScanner {
                 if let last = good[pid], last.strikes < maxStrikes {
                     good[pid] = (last.items, last.strikes + 1)
                     found += last.items
+                } else if isYoung {
+                    // Still starting up: an app often doesn't answer until its
+                    // run loop is going, and backing it off now would hide an
+                    // item it's about to create. Misses count from the end of
+                    // the grace period.
+                    good[pid] = nil
+                    silent[pid] = nil
                 } else {
                     good[pid] = nil
                     let misses = (silent[pid] ?? 0) + 1
@@ -218,14 +229,25 @@ enum MenuBarItemScanner {
         // That only counts while the bar itself is drawn. When it isn't (an
         // auto-hidden bar, a full-screen app) every window may be off screen,
         // and the geometry alone has to decide.
+        //
+        // A change in that verdict also has to hold for a moment before it
+        // counts. During a re-layout (an app quitting, an item changing width)
+        // frames lag the windows, and for a scan or two an item can be matched
+        // with a neighbor's window, or none, either way round.
         let windows = StatusItemWindow.all()
         let isDrawn = found.map { StatusItemWindow.matching($0.frame, in: windows)?.isOnscreen }
         let barIsDrawn = isDrawn.contains(true)
+        let previousVerdicts = windowVerdicts.withLock { $0 }
+        var verdicts: [ItemKey: WindowVerdict] = [:]
 
         var items: [ScannedItem] = []
         var identifiers = lastIdentifiers.withLock { $0 }
         for (item, drawn) in zip(found, isDrawn) {
-            let hidden = layout.isHidden(item.frame) || (barIsDrawn && drawn == false)
+            let key = ItemKey(processIdentifier: item.processIdentifier, index: item.index)
+            let verdict = (previousVerdicts[key] ?? WindowVerdict(undrawn: barIsDrawn && drawn == false))
+                .updated(undrawn: barIsDrawn && drawn == false, at: now)
+            verdicts[key] = verdict
+            let hidden = layout.isHidden(item.frame) || verdict.undrawn
 
             // Control Center keeps a pool of zero-sized placeholders for
             // modules the user has switched off. Those aren't overflow, but a
@@ -251,7 +273,50 @@ enum MenuBarItemScanner {
             )
         }
         lastIdentifiers.withLock { $0 = identifiers.filter { live.contains($0.key) } }
+        windowVerdicts.withLock { $0 = verdicts }
         return droppingRelocatedLiveActivities(items)
+    }
+
+    /// An item by owner and position, for state carried from scan to scan.
+    nonisolated private struct ItemKey: Hashable, Sendable {
+        let processIdentifier: pid_t
+        let index: Int
+    }
+
+    /// Each item's settled answer to "is its window off screen?". Rebuilt
+    /// every scan from the items found, so a departed item's entry goes with
+    /// it, and a new one is taken at its first reading.
+    nonisolated private static let windowVerdicts = Mutex<[ItemKey: WindowVerdict]>([:])
+
+    /// Whether an item's window is off screen, changing only once a different
+    /// reading has held for `settleTime`.
+    nonisolated private struct WindowVerdict: Sendable {
+        var undrawn: Bool
+        /// A different reading, and when it was first seen.
+        var pending: (undrawn: Bool, since: Date)?
+
+        /// Longer than a re-layout takes to settle, and shorter than the gap
+        /// between timed scans, so a real change is counted by the next one.
+        static let settleTime: TimeInterval = 0.5
+
+        init(undrawn: Bool) {
+            self.undrawn = undrawn
+        }
+
+        func updated(undrawn reading: Bool, at now: Date) -> WindowVerdict {
+            var next = self
+            if reading == undrawn {
+                next.pending = nil
+            } else if let pending, pending.undrawn == reading {
+                if now.timeIntervalSince(pending.since) >= Self.settleTime {
+                    next.undrawn = reading
+                    next.pending = nil
+                }
+            } else {
+                next.pending = (reading, now)
+            }
+            return next
+        }
     }
 
     /// Control Center draws a Live Activity (a timer mirrored from the phone,
@@ -553,14 +618,20 @@ nonisolated struct StatusItemWindow: Sendable {
 
     /// The window drawing the item at `itemFrame`, or nil if none matches.
     ///
-    /// The window is a few points wider than the Accessibility element, but the
-    /// two are centered on each other exactly, so match on center x.
+    /// The window's width differs from the Accessibility element's (an app's
+    /// is a point or two narrower, Control Center's modules up to 16 wider),
+    /// but the two are centered on each other exactly, so match on center x.
     ///
     /// Other things live at the status level too. Some utilities (Magnet,
     /// for one) park a full-screen transparent overlay there, centered on the
     /// screen's midline, which overflowed items pass right through. So the
     /// candidate also has to be shaped like this item's window: on the same
     /// row as the item, about as wide, and no taller than a menu bar.
+    ///
+    /// "About as wide" cuts both ways. While the bar re-lays out, windows move
+    /// before Accessibility frames catch up, and a wide item's stale center can
+    /// land on a narrow neighbor's window; without a lower bound the item
+    /// would take that window, and its on-screen state, as its own.
     static func matching(_ itemFrame: CGRect, in windows: [StatusItemWindow]) -> StatusItemWindow? {
         // A switched-off item has no size and no window of its own.
         guard itemFrame.width > 0, itemFrame.height > 0 else { return nil }
@@ -583,14 +654,18 @@ nonisolated struct StatusItemWindow: Sendable {
     private static func couldBeWindow(_ bounds: CGRect, of itemFrame: CGRect) -> Bool {
         let shortEnough = bounds.height <= maxStatusWindowHeight
         let narrowEnough = bounds.width <= itemFrame.width + maxExtraWidth
+        let wideEnough = bounds.width >= itemFrame.width - maxMissingWidth
         let sameRow = bounds.minY <= itemFrame.midY && bounds.maxY >= itemFrame.midY
-        return shortEnough && narrowEnough && sameRow
+        return shortEnough && narrowEnough && wideEnough && sameRow
     }
 
     /// Taller than any menu bar, notched or not.
     private static let maxStatusWindowHeight: CGFloat = 60
     /// How much wider than its Accessibility element a status window may be.
     private static let maxExtraWidth: CGFloat = 24
+    /// How much narrower. Measured at 2 at most; anything well past that is
+    /// some other item's window.
+    private static let maxMissingWidth: CGFloat = 4
 }
 
 /// Describes the strip of menu bar that macOS will actually draw status items

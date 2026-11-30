@@ -59,17 +59,30 @@ that run a target/action instead (Bitwarden, Claude) *do* work while hidden.
 menu items can be pressed directly. That's what `MirroredMenu` exploits, and
 it's why the app needs no icon movement at all.
 
+**What a mirrored entry really is takes some reading.** Separators are untitled
+`AXMenuItem`s that still list `AXPress`, so "has a press action" can't spot
+them. Custom-view entries have no `AXPress` at all, and usually carry
+Interface Builder's placeholder title "Item", which the view hides from anyone
+using the real menu (Amphetamine's duration picker and app chooser are both
+"Item"). Those are shown grayed out, a panel of controls as a note that they
+only work in the app's own menu. Option and Control alternates come through as
+separate adjacent entries with the same key (or none) and more modifiers; the
+mirror marks them `isAlternate` so they swap in while the modifier is held.
+
 **Accessibility exposes no images.** All 43 attributes on a status item, and not
 one is image-related. Real glyphs require screen capture.
 
 **Hidden items still have live window backing stores.** ScreenCaptureKit will
 capture them even though they're `onscr=false`. Matching an Accessibility item
-to its window is exact on center-x: the window is a few points wider but shares
-the item's center precisely. Center-x alone isn't enough, though. Other things
-live at the status window level too (Magnet parks a full-screen transparent
-overlay there, centered on the screen's midline, which overflowed items pass
-through), so a candidate also has to be bar-height, about the item's width, and
-on the item's row.
+to its window is exact on center-x: the widths differ (an app's window is a
+point or two narrower than its element, Control Center's modules up to 16
+wider) but the centers match precisely. Center-x alone isn't enough, though.
+Other things live at the status window level too (Magnet parks a full-screen
+transparent overlay there, centered on the screen's midline, which overflowed
+items pass through), so a candidate also has to be bar-height, within 4pt
+narrower to 24pt wider than the item, and on the item's row. The lower bound
+matters during a re-layout: windows move before Accessibility frames catch up,
+and a wide item's stale center can land on a narrow neighbor's window.
 
 **Fitting isn't the same as being drawn.** macOS 26 can leave an item undrawn
 in a slot that fits comfortably right of the notch, with an empty gap where the
@@ -80,7 +93,10 @@ window has `kCGWindowIsOnscreen` false is hidden whatever its frame says. That
 key, like the bounds, is readable without Screen Recording. The check only
 applies while at least one item's window is on screen, because an auto-hidden
 bar or a full-screen app may take every status window off screen at once, and
-then the geometry decides alone.
+then the geometry decides alone. Each item's verdict also changes only once a
+new reading has held for half a second, so a re-layout's brief mismatches (an
+app quitting, an item changing width) don't flicker the badge either way. A
+newly seen item is taken at its first reading.
 
 On macOS 26 every status item window is owned by **Control Center**, whichever
 app the item belongs to, so windows can't be matched to items by owner PID.
@@ -168,7 +184,11 @@ one slow reply doesn't make the badge or the strip flicker.
 
 Scans run every 2 seconds with a quarter of that as timer tolerance, and also
 immediately on an app switch (the frontmost app's menus decide how much room
-status items get) and on an app quitting. Scanning stops entirely, and the
+status items get) and on an app quitting. A request that arrives mid-scan isn't
+dropped: the scan running was set up before the event, so one more follows it,
+however many requests came in. Apps still inside their 30-second launch grace
+period aren't backed off for failing to answer either, since many don't until
+their run loop is going. Scanning stops entirely, and the
 strip closes, while the displays sleep, the screen is locked, or the user is
 switched out, and resumes with a fresh scan. Locking needs its own signal: the
 displays stay on for a while and the session stays active, so it's the

@@ -111,6 +111,12 @@ struct OverflowStripView: View {
             isFocused = true
             if model.openedWithKeyboard { selectedID = model.items.first?.id }
         }
+        // Rescans replace the list under the strip. Keep the keyboard on an
+        // item that's still there, or Return does nothing and VoiceOver is
+        // left on a cell that's gone.
+        .onChange(of: model.items.map(\.id)) { oldIDs, newIDs in
+            repairSelection(from: oldIDs, to: newIDs)
+        }
         .onKeyPress(.leftArrow) { moveSelection(by: -1) }
         .onKeyPress(.rightArrow) { moveSelection(by: 1) }
         .onKeyPress(.home) { selectEdge(first: true) }
@@ -233,6 +239,23 @@ struct OverflowStripView: View {
         }
         selectedID = ids[min(max(index + step, 0), ids.count - 1)]
         return .handled
+    }
+
+    /// A selected item that left takes its neighbor along with it, the one
+    /// now in its place. A strip opened from the keyboard while empty selects
+    /// the first item to arrive.
+    private func repairSelection(from oldIDs: [String], to newIDs: [String]) {
+        if let current = selectedID {
+            guard !newIDs.contains(current) else { return }
+            guard !newIDs.isEmpty else {
+                selectedID = nil
+                return
+            }
+            let index = oldIDs.firstIndex(of: current) ?? 0
+            selectedID = newIDs[min(index, newIDs.count - 1)]
+        } else if model.openedWithKeyboard {
+            selectedID = newIDs.first
+        }
     }
 
     private func selectEdge(first: Bool) -> KeyPress.Result {

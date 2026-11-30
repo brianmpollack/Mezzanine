@@ -21,7 +21,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var glyphGeneration = 0
     private var hiddenItems: [MenuBarItem] = []
     private var isPanelOpen = false
+    /// When the strip last closed itself (an outside click, losing key status,
+    /// Escape), as system uptime.
+    private var panelSelfDismissedAt: TimeInterval = -.infinity
     private var isScanning = false
+    /// A scan was asked for while one was running. The one running was set up
+    /// before whatever prompted the request (an app quitting, a switch, a
+    /// display change), so its result is already stale; another follows it.
+    private var rescanPending = false
     private var isTrusted = true
     private var hasRequestedScreenRecording = false
     /// Serial, because the scanner's empty-app cache expects one caller.
@@ -63,9 +70,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // Pressing the button from the keyboard or VoiceOver opens the strip,
+        // and there's no secondary click from there, so the menu holding Quit
+        // is offered as an action too. VoiceOver lists it with VO-Command-Space.
+        statusItem.button?.setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "Show Mezzanine menu") { [weak self] in
+                self?.showContextMenu()
+                return true
+            },
+            NSAccessibilityCustomAction(name: "Quit Mezzanine") {
+                NSApp.terminate(nil)
+                return true
+            },
+        ])
     }
 
     private static let statusItemAutosaveName = "MezzanineControl"
+
+    /// Longer than a click's press, shorter than a deliberate second click.
+    private static let reopenGuard: TimeInterval = 0.35
 
     private static let chevronImage = NSImage(
         systemSymbolName: "chevron.left.circle",
@@ -96,6 +119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
         if isSecondary {
             showContextMenu()
+        } else if event != nil, !isPanelOpen,
+                  ProcessInfo.processInfo.systemUptime - panelSelfDismissedAt < Self.reopenGuard {
+            // The strip closed itself on this click's mouse-down: opened from
+            // the keyboard it's key, and clicking the chevron takes that away.
+            // The click meant "close", which has already happened.
         } else {
             // No click means Full Keyboard Access or VoiceOver pressed it.
             togglePanel(viaKeyboard: event == nil)
@@ -165,7 +193,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.activate(item, cellFrame: cellFrame)
         }
         panel.show(view, below: button, takesKeyboard: viaKeyboard) { [weak self] in
-            self?.closePanel()
+            guard let self, self.isPanelOpen else { return }
+            self.panelSelfDismissedAt = ProcessInfo.processInfo.systemUptime
+            self.closePanel()
         }
         isPanelOpen = true
         startGlyphRefresh()
@@ -278,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stopRefreshing() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        rescanPending = false
     }
 
     /// Pauses scanning while the menu bar can't be seen, and rescans straight
@@ -363,7 +394,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// slow to sit on the main thread — every unresponsive process costs us its
     /// full messaging timeout, and there are a lot of processes.
     private func refresh() {
-        guard !isScanning else { return }
+        guard !isScanning else {
+            rescanPending = true
+            return
+        }
 
         // Without Accessibility access every scan comes back empty, which
         // would read as "nothing hidden". Say what's actually wrong instead.
@@ -389,6 +423,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // matching uses these frames too, so stale ones would drift.
                 if self.isPanelOpen {
                     self.stripModel.setItems(self.hiddenItems)
+                }
+                // Any number of requests during the scan collapse into one,
+                // and none runs once scanning has been paused.
+                if self.rescanPending {
+                    self.rescanPending = false
+                    self.refreshIfRunning()
                 }
             }
         }

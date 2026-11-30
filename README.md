@@ -190,9 +190,11 @@ genuinely reaches other apps' items is a direct download.
 - **Untested on a display stacked above or below the primary.** The geometry
   goes through the same code path, but that arrangement was never available to
   try. Reports welcome.
-- **Menus are mirrored as text.** Entries that are custom views (a slider, a
-  status row) or images appear under their accessibility description or label,
-  and choosing one presses it; their controls can't be operated from the copy.
+- **Menus are mirrored as text.** Image-only entries appear under their
+  accessibility description. Entries that are custom views appear as grayed-out
+  labels: a status row or header shows its text, and a panel of controls (a
+  slider, a duration picker) shows a note that its controls only work in the
+  app's own menu. Those controls can't be operated from the copy.
 - **Items without a menu** (those running a target/action instead) are pressed
   directly, which works while hidden — but if the press doesn't take, Mezzanine
   falls back to activating the owning app.

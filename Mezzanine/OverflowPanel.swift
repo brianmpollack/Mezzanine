@@ -150,7 +150,15 @@ final class OverflowPanel: NSPanel {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
             guard let self else { return }
-            guard !self.frame.contains(NSEvent.mouseLocation) else { return }
+            let location = NSEvent.mouseLocation
+            guard !self.frame.contains(location) else { return }
+            // Nor on our own status item. On macOS 26 its window belongs to
+            // Control Center, so the click looks like another app's; closing
+            // here would have the button's mouse-up open the strip again.
+            // Left alone, that mouse-up closes it.
+            if let anchorWindow = self.anchor?.window, anchorWindow.frame.contains(location) {
+                return
+            }
             self.onDismiss?()
         }
 
