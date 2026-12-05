@@ -52,6 +52,55 @@ struct MenuBarItem: Identifiable {
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
     }
 
+    /// Right-clicks the real status item, for apps whose right-click does its
+    /// own thing (Amphetamine's starts or ends a session). Works while the item
+    /// is hidden.
+    ///
+    /// Sent as a Control-click, the secondary click macOS offers anyone without
+    /// a second button, posted to whoever owns the item's window: on macOS 26,
+    /// Control Center, which hands clicks on to the item's app whether or not
+    /// the item is drawn. A real right-click can't be sent. The window server
+    /// delivers those straight to the app, tagged with a handle for the app's
+    /// side of the item that nothing else can read, and AppKit drops a posted
+    /// one, which lacks it, as belonging to no window. An app that only checks
+    /// for `.rightMouseUp` will take the Control-click as a left click.
+    ///
+    /// Returns false when the item's window can't be found, so callers can
+    /// fall back. `modifiers` are any the user held, passed on with Control.
+    @discardableResult
+    func secondaryClick(modifiers: CGEventFlags = []) -> Bool {
+        // The scan's frame can be a couple of seconds old, and the bar may
+        // have shifted since.
+        let current = MenuBarItemScanner.readFrame(element) ?? frame
+        guard let window = StatusItemWindow.matching(current, in: StatusItemWindow.all()) else {
+            return false
+        }
+        let point = CGPoint(x: window.bounds.midX, y: window.bounds.midY)
+        let source = CGEventSource(stateID: .hidSystemState)
+        let events = [CGEventType.leftMouseDown, .leftMouseUp].compactMap {
+            CGEvent(mouseEventSource: source, mouseType: $0,
+                    mouseCursorPosition: point, mouseButton: .left)
+        }
+        guard events.count == 2 else { return false }
+        for event in events {
+            event.flags = modifiers.union(.maskControl)
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                                       value: Int64(window.id))
+            event.setIntegerValueField(Self.targetWindowField, value: Int64(window.id))
+            // To one process, so the pointer stays where it is and nothing
+            // else on screen sees the click.
+            event.postToPid(window.ownerPID)
+        }
+        return true
+    }
+
+    /// The window an event is addressed to, an undocumented field. Control
+    /// Center routes a posted click by it and ignores the two public window
+    /// fields.
+    private static let targetWindowField = CGEventField(rawValue: 0x33)!
+
     /// Last resort when the item itself can't be opened: bring its app forward.
     /// By process, not bundle ID: the owner may have no bundle at all, and with
     /// two copies of an app running only this one owns the item.
@@ -534,7 +583,7 @@ enum MenuBarItemScanner {
     }
 
     /// Nil when either half of the frame couldn't be read.
-    nonisolated private static func readFrame(_ element: AXUIElement) -> CGRect? {
+    nonisolated static func readFrame(_ element: AXUIElement) -> CGRect? {
         var origin = CGPoint.zero
         var size = CGSize.zero
         guard let position: AXValue = copyAttribute(element, kAXPositionAttribute),
@@ -597,6 +646,10 @@ nonisolated struct StatusItemWindow: Sendable {
     /// Whether the window server is compositing it. False for a hidden item,
     /// whose window keeps a live backing store but isn't drawn.
     let isOnscreen: Bool
+    /// The process the window server says owns it: Control Center on macOS
+    /// 26, whichever app the item belongs to. A click meant for the item has
+    /// to be posted to this process, not to the item's app.
+    let ownerPID: pid_t
 
     static func all() -> [StatusItemWindow] {
         guard let infos = CGWindowListCopyWindowInfo(
@@ -607,12 +660,13 @@ nonisolated struct StatusItemWindow: Sendable {
         return infos.compactMap { info in
             guard (info[kCGWindowLayer as String] as? Int) == statusLevel,
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
                   let dict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dict),
                   bounds.width > 0, bounds.height > 0
             else { return nil }
             let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            return StatusItemWindow(id: id, bounds: bounds, isOnscreen: isOnscreen)
+            return StatusItemWindow(id: id, bounds: bounds, isOnscreen: isOnscreen, ownerPID: ownerPID)
         }
     }
 

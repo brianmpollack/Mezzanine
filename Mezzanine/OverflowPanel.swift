@@ -200,6 +200,62 @@ final class OverflowPanel: NSPanel {
         return true
     }
 
+    /// Whether the click under way began as a secondary click: the right
+    /// button, or the left with Control held.
+    private var clickIsSecondary = false
+
+    /// A SwiftUI button only answers the left button, so a right-click on a
+    /// cell did nothing at all. The right button's events are handed on as the
+    /// left button's, which gives a right-click the same pressed highlight, and
+    /// the same cancelling on a drag off the cell, and the panel remembers which
+    /// kind of click it was for `isSecondaryClick(_:)`.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .rightMouseDown: clickIsSecondary = true
+        case .leftMouseDown: clickIsSecondary = event.modifierFlags.contains(.control)
+        default: break
+        }
+        super.sendEvent(Self.leftButtonEquivalent(of: event) ?? event)
+    }
+
+    /// Whether `event`, the one that set a cell's button off, ends a secondary
+    /// click on this panel. False for anything that isn't a mouse-up here, such
+    /// as Return pressing the keyboard selection.
+    ///
+    /// Judged from the mouse-down, so letting go of Control before the button
+    /// still counts as a Control-click. The button's action sees the right
+    /// button's mouse-up as it arrived, because `NSApp.currentEvent` is set
+    /// before the panel swaps it.
+    func isSecondaryClick(_ event: NSEvent?) -> Bool {
+        guard let event, event.window === self else { return false }
+        switch event.type {
+        case .rightMouseUp: return true
+        case .leftMouseUp: return clickIsSecondary
+        default: return false
+        }
+    }
+
+    private static func leftButtonEquivalent(of event: NSEvent) -> NSEvent? {
+        let type: NSEvent.EventType
+        switch event.type {
+        case .rightMouseDown: type = .leftMouseDown
+        case .rightMouseDragged: type = .leftMouseDragged
+        case .rightMouseUp: type = .leftMouseUp
+        default: return nil
+        }
+        return NSEvent.mouseEvent(
+            with: type,
+            location: event.locationInWindow,
+            modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp,
+            windowNumber: event.windowNumber,
+            context: nil,
+            eventNumber: event.eventNumber,
+            clickCount: event.clickCount,
+            pressure: event.pressure
+        )
+    }
+
     override func resignKey() {
         super.resignKey()
         onDismiss?()

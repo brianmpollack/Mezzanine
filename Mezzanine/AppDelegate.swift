@@ -190,7 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
 
         let view = OverflowStripView(model: stripModel) { [weak self] item, cellFrame in
-            self?.activate(item, cellFrame: cellFrame)
+            guard let self else { return }
+            let event = NSApp.currentEvent
+            if self.panel.isSecondaryClick(event) {
+                self.activateSecondary(item, cellFrame: cellFrame,
+                                       modifiers: Self.passedOnModifiers(of: event))
+            } else {
+                self.activate(item, cellFrame: cellFrame)
+            }
+        } onSecondarySelect: { [weak self] item, cellFrame in
+            self?.activateSecondary(item, cellFrame: cellFrame)
         }
         panel.show(view, below: button, takesKeyboard: viaKeyboard) { [weak self] in
             guard let self, self.isPanelOpen else { return }
@@ -289,6 +298,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 item.activateOwningApp()
             }
         }
+    }
+
+    /// A right-click or Control-click on a cell, or VoiceOver's Show Menu.
+    /// The real item gets the secondary click, so an app whose right-click
+    /// differs from its left does what it would on the menu bar: Amphetamine's
+    /// starts or ends a session instead of showing its menu. A menu the app
+    /// opens itself drops from the item's hidden slot rather than the strip,
+    /// because the app places it.
+    ///
+    /// Falls back to the left-click path when the item's window can't be
+    /// found, so the click still opens something.
+    private func activateSecondary(_ item: MenuBarItem, cellFrame: CGRect?,
+                                   modifiers: CGEventFlags = []) {
+        closePanel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard !item.secondaryClick(modifiers: modifiers) else { return }
+            self?.activate(item, cellFrame: cellFrame)
+        }
+    }
+
+    /// The modifiers held through a click on the strip that a status item might
+    /// care about (Option, Shift, Command), for passing on with a secondary
+    /// click. Control is left out: the secondary click adds it either way.
+    private static func passedOnModifiers(of event: NSEvent?) -> CGEventFlags {
+        guard let flags = event?.modifierFlags else { return [] }
+        var passed: CGEventFlags = []
+        if flags.contains(.option) { passed.insert(.maskAlternate) }
+        if flags.contains(.shift) { passed.insert(.maskShift) }
+        if flags.contains(.command) { passed.insert(.maskCommand) }
+        return passed
     }
 
     // MARK: - Refresh

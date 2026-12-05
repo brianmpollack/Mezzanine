@@ -46,6 +46,10 @@ struct OverflowStripView: View {
     /// Called with the chosen item and its cell's frame in the window, so the
     /// menu can drop from under the cell.
     let onSelect: (MenuBarItem, CGRect?) -> Void
+    /// Called for VoiceOver's Show Menu, its stand-in for a right-click. A
+    /// right-click with the pointer comes through `onSelect` like any click;
+    /// the panel says which button it was.
+    let onSecondarySelect: (MenuBarItem, CGRect?) -> Void
 
     /// Past this many icons the strip stops growing and starts scrolling.
     private static let maxVisibleIcons = 14
@@ -206,6 +210,8 @@ struct OverflowStripView: View {
         // which one that is.
         .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
         .accessibilityFocused($voiceOverFocus, equals: item.id)
+        // VoiceOver's Show Menu (VO-Shift-M) is its right-click.
+        .accessibilityAction(.showMenu) { onSecondarySelect(item, cellFrames[item.id]) }
     }
 
     /// What VoiceOver reads for a cell. Sighted users can tell two items from

@@ -28,7 +28,13 @@ non-activating panel at menu level, 33pt tall, hung 5pt below our status item's
 window and centered on it. Its top edge is fixed when it opens (an auto-hiding
 menu bar slides away under it), and it re-centers whenever its content changes
 width. Each cell is as wide as its item is on the menu bar, not as wide as the
-latest capture, so animated glyphs don't make it shift. Escape closes it.
+latest capture, so animated glyphs don't make it shift. A right-click or
+Control-click on a cell is passed on to the real item as a secondary click
+(see below), so an app whose right-click does something else (Amphetamine's
+starts or ends a session) behaves as it does on the menu bar; VoiceOver's Show
+Menu does the same. The panel hands right-button events on as left-button ones,
+because a SwiftUI button ignores the right, and remembers which button it was.
+Escape closes it.
 Opened from the keyboard or VoiceOver it also takes key status: arrows choose,
 Return opens, and Command shortcuts close it rather than reaching Mezzanine's
 own menu. The selected cell carries the accessibility "selected" trait and
@@ -53,6 +59,29 @@ tells you nothing. Containment in the drawable region is the test.
 **A hidden item cannot open its own menu.** `AXPress` fails with
 `kAXErrorCannotComplete` — AppKit has no on-screen anchor for the menu. Items
 that run a target/action instead (Bitwarden, Claude) *do* work while hidden.
+
+**Clicks can be forwarded through Control Center, though.** Every status
+item's window belongs to Control Center on macOS 26 (see below), and a left
+click posted to Control Center's process with `CGEvent.postToPid`, addressed to
+the item's window, reaches the item's app whether or not the item is drawn.
+The app's own menu opens, dropping from the hidden slot. The address goes in
+undocumented event field `0x33`; the two public window fields alone are ignored.
+Control-clicks come through with Control held, which is how a right-click on a
+strip cell is passed on. A real right-click can't be forwarded. Control Center
+doesn't pass those on; the window server sends them straight to the app,
+tagged (undocumented field 146) with a handle for the app's side of the item,
+which macOS 26 hosts as a scene inside Control Center. AppKit finds the status
+window by that handle, not by the window number (the app's own number for it
+is `0x100000000`, which no event field can even hold), and nothing outside the
+app or Control Center can read it. A right-click posted to the app arrives
+without it and AppKit drops it as belonging to no window. So an app that tells
+a right-click from a Control-click gets the Control-click. Synthetic Escape doesn't close a
+menu opened this way, but nor does it close one opened by a click through the
+hardware event path on a visible status item, so that says nothing about the
+real key; `AXCancel` on
+the open `AXMenu` does close it. Left clicks still use the mirrored menu below,
+which drops from under the strip's cell rather than from somewhere under the
+notch.
 
 **But the menu's contents stay readable.** The `AXMenu` child and all its
 `AXMenuItem`s are enumerable whether or not the item is drawn, and individual
