@@ -23,6 +23,41 @@ unaltered, while those say Apple vouched for it.
 
 ---
 
+## 1.1.3 (4 December 2026)
+
+Right-clicking an icon in the strip works. It used to do nothing; now a
+right-click or Control-click, or VoiceOver's Show Menu, is passed on to the
+hidden icon itself, so an app whose right-click does something different from
+its left behaves as it does on the menu bar (Amphetamine starts or ends a
+session). Left clicks still open the mirrored menu under the strip.
+
+Developer ID signed, notarized and stapled. Verified from a quarantined copy.
+
+| | |
+|---|---|
+| Marketing version | 1.1.3 |
+| Build | 6 |
+| Minimum macOS | 26.0 |
+| File | `Mezzanine-1.1.3.dmg` (1.7 MB) |
+
+**Hashes**
+
+```
+DMG  sha256  366d291321b1a97d053a21c5d16a235ea699aabaeede62caac77b62e9b29cb9c
+DMG  cdhash  db455820f369c54ffd75a9cc64dbc4f5bf99f9ab
+app  cdhash  4d35af908d4eda6e7a6ce2ac3c4ec262ab1c9616
+```
+
+**Notarization:** two submissions, because the app and the disk image are
+separate artifacts:
+
+```
+8bec0af6-66fa-461d-95a2-756f915516f4   Mezzanine.zip   Accepted   app
+d1452412-2216-4c10-8d4a-11c6e0987e3a   Mezzanine-1.1.3.dmg   Accepted   shipped
+```
+
+Signature timestamps: app `2026-12-04 20:31:45`, DMG `2026-12-04 20:32:08`.
+
 ## 1.1.2 (30 November 2026)
 
 Hidden icons are found that 1.1.1 missed: macOS 26 can leave an icon undrawn
